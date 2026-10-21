@@ -1,0 +1,73 @@
+/* Establish shared enums & structs for game */
+
+#ifndef POKER_H
+#define POKER_H
+
+#include <stdbool.h>
+
+#define DECK_SIZE 52
+#define MAX_PLAYERS 10
+#define HOLE_CARDS 2
+#define MAX_COMMUNITY_CARDS 5
+
+typedef enum {
+    HEARTS,
+    DIAMONDS,
+    CLUBS,
+    SPADES
+} Suit;
+
+typedef enum {
+    TWO = 2,
+    THREE,
+    FOUR,
+    FIVE,
+    SIX,
+    SEVEN,
+    EIGHT,
+    NINE,
+    TEN,
+    JACK,
+    QUEEN,
+    KING,
+    ACE
+} Rank;
+
+typedef struct {
+    Suit suit;
+    Rank rank;
+} Card;
+
+typedef struct {
+    Card cards[DECK_SIZE];
+    int next_card;
+} Deck;
+
+typedef struct {
+    char name[32];
+    int chips;
+    Card hole_cards[HOLE_CARDS];
+    bool folded;
+    bool active;
+} Player;
+
+typedef struct {
+    Deck deck;
+    Player players[MAX_PLAYERS];
+
+    int player_count;
+    Card community_cards[MAX_COMMUNITY_CARDS];
+    int commnunity_card_count;
+
+    int pot;
+    int current_player;
+    int dealer_position;
+    int small_blind;
+    int big_blind;
+} Game;
+
+void initialize_deck(Deck *deck);
+void shuffle_deck(Deck *deck);
+bool deal_card(Deck *deck, Card *card);
+
+#endif
