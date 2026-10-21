@@ -1,0 +1,51 @@
+#include <string.h>
+#include "poker.h"
+
+void initialize_game(Game *game, int starting_chips, int small_blind, int big_blind) {
+    initialize_deck(&game->deck);
+
+    game->player_count = 0;
+    game->community_card_count = 0;
+    game->pot = 0;
+    game->current_player = 0;
+    game->dealer_position = 0;
+
+    game->starting_chips = starting_chips;
+    game->small_blind = small_blind;
+    game->big_blind = big_blind;
+
+    for (int i = 0; i < MAX_COMMUNITY_CARDS; i++) {
+        game->community_cards[i].rank = TWO;
+        game->community_cards[i].suit = HEARTS;
+    }
+
+    for (int i = 0; i < MAX_PLAYERS; i++) {
+        game->players[i].name[0] = '\0';
+        game->players[i].chips = starting_chips;
+        game->players[i].folded = false;
+        game->players[i].active = false;
+    } 
+}
+
+bool add_player(Game *game, const char* name) {
+    if (game->player_count >= MAX_PLAYERS) {
+        return false;
+    }
+
+    if (name == NULL || name[0] == '\0') {
+        return false;
+    }
+
+    Player *player = &game->players[game->player_count];
+
+    strncpy(player->name, name, sizeof(player->name) - 1);
+    player->name[sizeof(player->name) - 1] = '\0';
+
+    player->chips = game->starting_chips;
+    player->folded = false;
+    player->active = true;
+
+    game->player_count++;
+
+    return true;
+}

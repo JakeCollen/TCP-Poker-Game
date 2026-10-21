@@ -57,11 +57,12 @@ typedef struct {
 
     int player_count;
     Card community_cards[MAX_COMMUNITY_CARDS];
-    int commnunity_card_count;
+    int community_card_count;
 
     int pot;
     int current_player;
     int dealer_position;
+    int starting_chips;
     int small_blind;
     int big_blind;
 } Game;
@@ -69,5 +70,7 @@ typedef struct {
 void initialize_deck(Deck *deck);
 void shuffle_deck(Deck *deck);
 bool deal_card(Deck *deck, Card *card);
+void initialize_game(Game *game, int starting_chips, int small_blind, int big_blind);
+bool add_player(Game *game, const char *name);
 
 #endif
