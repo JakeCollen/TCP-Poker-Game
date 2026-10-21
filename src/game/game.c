@@ -14,6 +14,9 @@ void initialize_game(Game *game, int starting_chips, int small_blind, int big_bl
     game->small_blind = small_blind;
     game->big_blind = big_blind;
 
+    game->current_bet = 0;
+    game->min_raise = big_blind;
+
     for (int i = 0; i < MAX_COMMUNITY_CARDS; i++) {
         game->community_cards[i].rank = TWO;
         game->community_cards[i].suit = HEARTS;
@@ -24,6 +27,9 @@ void initialize_game(Game *game, int starting_chips, int small_blind, int big_bl
         game->players[i].chips = starting_chips;
         game->players[i].folded = false;
         game->players[i].active = false;
+        game->players[i].current_bet = 0;
+        game->players[i].total_bet = 0;
+        game->players[i].acted_this_round = false;
     } 
 }
 
@@ -44,6 +50,9 @@ bool add_player(Game *game, const char* name) {
     player->chips = game->starting_chips;
     player->folded = false;
     player->active = true;
+    player->current_bet = 0;
+    player->total_bet = 0;
+    player->acted_this_round = false;
 
     game->player_count++;
 
@@ -101,4 +110,92 @@ bool deal_community_cards(Game *game, int count) {
     }
 
     return true;
+}
+
+bool player_action(Game *game, int player_index, ActionType action, int raise_amount) {
+    if (player_index < 0 || player_index >= game->player_count) {
+        return false;
+    }
+
+    Player *player = &game->players[player_index];
+
+    if (!player->active || player->folded || player->chips <= 0) {
+        return false;
+    }
+
+    if (player->acted_this_round) {
+        return false;
+    }
+
+    int amount_to_call = game->current_bet - player->current_bet;
+
+    switch (action) {
+        case ACTION_FOLD:
+            player->folded = true;
+            player->acted_this_round = true;
+            return true;
+        
+        case ACTION_CHECK:
+            if (amount_to_call != 0) {
+                return false;
+            }
+
+            player->acted_this_round = true;
+            return true;
+
+        case ACTION_CALL:
+            if (amount_to_call <= 0) {
+                return false;
+            }
+
+            if (amount_to_call > player->chips) {
+                amount_to_call = player->chips;
+            }
+
+            player->chips -= amount_to_call;
+            player->current_bet += amount_to_call;
+            player->total_bet += amount_to_call;
+            game->pot += amount_to_call;
+            player->acted_this_round = true;
+            return true;
+
+        case ACTION_RAISE: {
+            if (raise_amount <= game->current_bet) {
+                return false;
+            }
+
+            int amount_to_add = raise_amount - player->current_bet;
+
+            if (amount_to_add > player->chips) {
+                return false;
+            }
+
+            if (raise_amount - game->current_bet < game->min_raise) {
+                return false;
+            }
+
+            int raise_increment = raise_amount - game->current_bet;
+
+            player->chips -= amount_to_add;
+            player->current_bet = raise_amount;
+            player->total_bet += amount_to_add;
+            game->pot += amount_to_add;
+
+            game->min_raise = raise_increment;
+            game->current_bet = raise_amount;
+
+            player->acted_this_round = true;
+
+            for (int i = 0; i < game->player_count; i++) {
+                if (i != player_index && game->players[i].active && !game->players[i].folded) {
+                    game->players[i].acted_this_round = false;
+                }
+            }
+
+            return true;
+        }
+
+        default:
+            return false;
+    }
 }

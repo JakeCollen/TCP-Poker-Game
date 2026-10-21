@@ -49,6 +49,9 @@ typedef struct {
     Card hole_cards[HOLE_CARDS];
     bool folded;
     bool active;
+    int current_bet;
+    int total_bet;
+    bool acted_this_round;
 } Player;
 
 typedef struct {
@@ -65,7 +68,17 @@ typedef struct {
     int starting_chips;
     int small_blind;
     int big_blind;
+
+    int current_bet;
+    int min_raise;
 } Game;
+
+typedef enum {
+    ACTION_FOLD,
+    ACTION_CHECK,
+    ACTION_CALL,
+    ACTION_RAISE
+} ActionType;
 
 void initialize_deck(Deck *deck);
 void shuffle_deck(Deck *deck);
@@ -74,5 +87,6 @@ void initialize_game(Game *game, int starting_chips, int small_blind, int big_bl
 bool add_player(Game *game, const char *name);
 bool deal_hole_cards(Game *game);
 bool deal_community_cards(Game *game, int count);
+bool player_action(Game *game, int player_index, ActionType action, int raise_amount);
 
 #endif
