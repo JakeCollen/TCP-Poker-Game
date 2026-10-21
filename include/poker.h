@@ -72,5 +72,6 @@ void shuffle_deck(Deck *deck);
 bool deal_card(Deck *deck, Card *card);
 void initialize_game(Game *game, int starting_chips, int small_blind, int big_blind);
 bool add_player(Game *game, const char *name);
+bool deal_hole_cards(Game *game);
 
 #endif

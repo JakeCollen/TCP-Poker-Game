@@ -49,3 +49,23 @@ bool add_player(Game *game, const char* name) {
 
     return true;
 }
+
+bool deal_hole_cards(Game *game) {
+    if (game->player_count < 2) {
+        return false;
+    }
+
+    shuffle_deck(&game->deck);
+
+    game->deck.next_card = 0;
+
+    for (int round = 0; round < HOLE_CARDS; round++) {
+        for (int i = 0; i < game->player_count; i++) {
+            if (!deal_card(&game->deck, &game->players[i].hole_cards[round])) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}

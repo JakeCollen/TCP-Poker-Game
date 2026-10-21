@@ -31,6 +31,15 @@ int main(void) {
     printf("Starting chips: %d\n", game.players[0].chips);
     printf("Blinds: %d/%d\n", game.small_blind, game.big_blind);
 
+    if (!deal_hole_cards(&game)) {
+        printf("ERROR: Could not deal hole cards.\n");
+        return 1;
+    }
+
+    printf("Jake's cards: rank=%d suit=%d, rank%d suit=%d\n", game.players[0].hole_cards[0].rank, game.players[0].hole_cards[0].suit, game.players[0].hole_cards[1].rank, game.players[0].hole_cards[1].suit);
+    printf("Player2's cards: rank=%d suit=%d, rank%d suit=%d\n", game.players[1].hole_cards[0].rank, game.players[1].hole_cards[0].suit, game.players[1].hole_cards[1].rank, game.players[1].hole_cards[1].suit);
+
+
     printf("Success: game initialized correctly.\n");
     return 0;
 }
