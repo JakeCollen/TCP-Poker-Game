@@ -69,3 +69,36 @@ bool deal_hole_cards(Game *game) {
 
     return true;
 }
+
+bool deal_community_cards(Game *game, int count) {
+    if (count != 3 && count != 1) {
+        return false;
+    }
+
+    if (game->community_card_count + count > MAX_COMMUNITY_CARDS) {
+        return false;
+    }
+
+    if (count == 3 && game->community_card_count != 0) {
+        return false;
+    }
+
+    if (count == 1 && game->community_card_count < 3) {
+        return false;
+    }
+
+    Card burned_card;
+    if (!deal_card(&game->deck, &burned_card)) {
+        return false;
+    }
+
+    for (int i = 0; i < count; i++) {
+        if (!deal_card(&game->deck, &game->community_cards[game->community_card_count])) {
+            return false;
+        }
+
+        game->community_card_count++;
+    }
+
+    return true;
+}

@@ -39,6 +39,21 @@ int main(void) {
     printf("Jake's cards: rank=%d suit=%d, rank%d suit=%d\n", game.players[0].hole_cards[0].rank, game.players[0].hole_cards[0].suit, game.players[0].hole_cards[1].rank, game.players[0].hole_cards[1].suit);
     printf("Player2's cards: rank=%d suit=%d, rank%d suit=%d\n", game.players[1].hole_cards[0].rank, game.players[1].hole_cards[0].suit, game.players[1].hole_cards[1].rank, game.players[1].hole_cards[1].suit);
 
+    if (!deal_community_cards(&game, 3)) {
+        printf("ERROR: Could not deal the flop.\n");
+        return 1;
+    }
+
+    if (!deal_community_cards(&game, 1)) {
+        printf("ERROR: Could not deal the turn.\n");
+        return 1;
+    } 
+
+    if (!deal_community_cards(&game, 1)) {
+        printf("ERROR: Could not deal the river.\n");
+        return 1;
+    }
+
 
     printf("Success: game initialized correctly.\n");
     return 0;
