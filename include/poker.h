@@ -90,5 +90,7 @@ bool deal_community_cards(Game *game, int count);
 bool player_action(Game *game, int player_index, ActionType action, int raise_amount);
 void start_betting_round(Game *game);
 bool post_blinds(Game *game);
+void set_first_to_act(Game *game, bool preflop);
+bool advance_turn(Game *game);
 
 #endif

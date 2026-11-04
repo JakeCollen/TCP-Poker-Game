@@ -40,6 +40,21 @@ int main(void) {
     printf("Jake's remaining chips: %d\n", game.players[0].chips);
     printf("Player2's remaining chips: %d\n", game.players[1].chips);
 
+    set_first_to_act(&game, true);
+
+    printf("First to act preflop: %s\n", game.players[game.current_player].name);
+
+    if (!advance_turn(&game)) {
+        printf("ERROR: Could not advance turn.\n");
+        return 1;
+    }
+
+    printf("Next player : %s\n", game.players[game.current_player].name);
+
+    set_first_to_act(&game, false);
+
+    printf("First to act postflop: %s\n", game.players[game.current_player].name);
+
     if (!deal_hole_cards(&game)) {
         printf("ERROR: Could not deal hole cards.\n");
         return 1;

@@ -1,4 +1,5 @@
 #include <string.h>
+#include <stdio.h>
 #include "poker.h"
 
 void initialize_game(Game *game, int starting_chips, int small_blind, int big_blind) {
@@ -215,8 +216,18 @@ bool post_blinds(Game *game) {
         return false;
     }
 
-    int small_blind_player = (game->dealer_position + 1) % game->player_count;
-    int big_blind_player = (game->dealer_position + 2) % game->player_count;
+    int small_blind_player;
+    int big_blind_player;
+    
+    if (game->player_count == 2) {
+        small_blind_player = game->dealer_position;
+        big_blind_player = (game->dealer_position + 1) % game->player_count;
+    } else {
+        small_blind_player = (game->dealer_position + 1) % game->player_count;
+        big_blind_player = (game->dealer_position + 2) % game->player_count;
+    }
+
+    
 
     Player *small = &game->players[small_blind_player];
     Player *big = &game->players[big_blind_player];
@@ -250,4 +261,48 @@ bool post_blinds(Game *game) {
     game->min_raise = game->big_blind;
 
     return true;
+}
+
+void set_first_to_act(Game *game, bool preflop) {
+    int start_position;
+
+    if (preflop && game->player_count == 2) {
+        start_position = game->dealer_position;
+    } else if (preflop) {
+        start_position = (game->dealer_position + 3) % game->player_count;
+    } else {
+        start_position = (game->dealer_position + 1) % game->player_count;
+    }
+
+    for (int i=0; i < game->player_count; i++) {
+        int position = (start_position + i) % game->player_count;
+        Player *player = &game->players[position];
+
+        if (player->active && !player->folded && player->chips > 0) {
+            game->current_player = position;
+            return;
+        }
+    }
+    
+    game->current_player = -1;
+}
+
+bool advance_turn(Game *game) {
+    if (game->player_count < 2 || game->current_player < 0) {
+        return false;
+    }
+
+    for (int i = 1; i < game->player_count; i++) {
+        int position = (game->current_player + i)
+                       % game->player_count;
+
+        Player *player = &game->players[position];
+
+        if (player->active && !player->folded && player->chips > 0) {
+            game->current_player = position;
+            return true;
+        }
+    }
+
+    return false;
 }
