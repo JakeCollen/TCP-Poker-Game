@@ -199,3 +199,55 @@ bool player_action(Game *game, int player_index, ActionType action, int raise_am
             return false;
     }
 }
+
+void start_betting_round(Game *game) {
+    game->current_bet = 0;
+    game->min_raise = game->big_blind;
+
+    for (int i = 0; i < game->player_count; i++) {
+        game->players[i].current_bet = 0;
+        game->players[i].acted_this_round = false;
+    }
+}
+
+bool post_blinds(Game *game) {
+    if (game->player_count < 2) {
+        return false;
+    }
+
+    int small_blind_player = (game->dealer_position + 1) % game->player_count;
+    int big_blind_player = (game->dealer_position + 2) % game->player_count;
+
+    Player *small = &game->players[small_blind_player];
+    Player *big = &game->players[big_blind_player];
+
+    if (!small->active || small->folded || !big->active || big->folded) {
+        return false;
+    }
+
+    int small_amount = game->small_blind;
+    if (small_amount > small->chips) {
+        small_amount = small->chips;
+    }
+
+
+    int big_amount = game->big_blind;
+    if (big_amount > big->chips) {
+        big_amount = big->chips;
+    }
+
+    small->chips -= small_amount;
+    small->current_bet += small_amount;
+    small->total_bet += small_amount;
+    game->pot += small_amount;
+
+    big->chips -= big_amount;
+    big->current_bet += big_amount;
+    big->total_bet += big_amount;
+    game->pot += big_amount;
+
+    game->current_bet = big_amount;
+    game->min_raise = game->big_blind;
+
+    return true;
+}

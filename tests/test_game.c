@@ -31,6 +31,15 @@ int main(void) {
     printf("Starting chips: %d\n", game.players[0].chips);
     printf("Blinds: %d/%d\n", game.small_blind, game.big_blind);
 
+    if (!post_blinds(&game)) {
+        printf("ERROR: Could not post blinds.\n");
+        return 1;
+    }
+
+    printf("Pot after blinds: %d\n", game.pot);
+    printf("Jake's remaining chips: %d\n", game.players[0].chips);
+    printf("Player2's remaining chips: %d\n", game.players[1].chips);
+
     if (!deal_hole_cards(&game)) {
         printf("ERROR: Could not deal hole cards.\n");
         return 1;
@@ -54,7 +63,6 @@ int main(void) {
         return 1;
     }
 
-
-    printf("Success: game initialized correctly.\n");
+    printf("Success: game working correctly.\n");
     return 0;
 }

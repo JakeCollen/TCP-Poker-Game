@@ -88,5 +88,7 @@ bool add_player(Game *game, const char *name);
 bool deal_hole_cards(Game *game);
 bool deal_community_cards(Game *game, int count);
 bool player_action(Game *game, int player_index, ActionType action, int raise_amount);
+void start_betting_round(Game *game);
+bool post_blinds(Game *game);
 
 #endif
