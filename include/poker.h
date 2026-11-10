@@ -33,6 +33,14 @@ typedef enum {
     ACE
 } Rank;
 
+typedef enum {
+    PREFLOP,
+    FLOP,
+    TURN,
+    RIVER,
+    SHOWDOWN
+} GameStage;
+
 typedef struct {
     Suit suit;
     Rank rank;
@@ -61,6 +69,7 @@ typedef struct {
     int player_count;
     Card community_cards[MAX_COMMUNITY_CARDS];
     int community_card_count;
+    GameStage stage;
 
     int pot;
     int current_player;
@@ -92,5 +101,6 @@ void start_betting_round(Game *game);
 bool post_blinds(Game *game);
 void set_first_to_act(Game *game, bool preflop);
 bool advance_turn(Game *game);
+bool betting_round_complete(Game *game);
 
 #endif

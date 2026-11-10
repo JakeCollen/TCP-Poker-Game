@@ -55,6 +55,30 @@ int main(void) {
 
     printf("First to act postflop: %s\n", game.players[game.current_player].name);
 
+    start_betting_round(&game);
+
+    if (betting_round_complete(&game)) {
+        printf("ERROR: Betting round completed too early.\n");
+        return 1;
+    }
+
+    if (!player_action(&game, 0, ACTION_CHECK, 0)) {
+        printf("ERROR: Jake could not check.\n");
+        return 1;
+    }
+
+    if (!player_action(&game, 1, ACTION_CHECK, 0)) {
+        printf("ERROR: Player2 could not check.\n");
+        return 1;
+    }
+
+    if (!betting_round_complete(&game)) {
+        printf("ERROR: Betting round should be complete.\n");
+        return 1;
+    }
+
+    printf("Success: betting round completion tests passed.\n");
+
     if (!deal_hole_cards(&game)) {
         printf("ERROR: Could not deal hole cards.\n");
         return 1;

@@ -306,3 +306,27 @@ bool advance_turn(Game *game) {
 
     return false;
 }
+
+bool betting_round_complete(Game *game) {
+    for (int i = 0; i < game->player_count; i++) {
+        Player *player = &game->players[i];
+
+        if (!player->active || player->folded) {
+            continue;
+        }
+
+        if (player->chips == 0) {
+            continue;
+        }
+
+        if (!player->acted_this_round) {
+            return false;
+        }
+
+        if (player->current_bet != game->current_bet) {
+            return false;
+        }
+    }
+
+    return true;
+}
