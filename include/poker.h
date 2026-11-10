@@ -102,5 +102,6 @@ bool post_blinds(Game *game);
 void set_first_to_act(Game *game, bool preflop);
 bool advance_turn(Game *game);
 bool betting_round_complete(Game *game);
+bool advance_stage(Game *game);
 
 #endif

@@ -5,6 +5,7 @@
 void initialize_game(Game *game, int starting_chips, int small_blind, int big_blind) {
     initialize_deck(&game->deck);
 
+    game->stage = PREFLOP;
     game->player_count = 0;
     game->community_card_count = 0;
     game->pot = 0;
@@ -327,6 +328,47 @@ bool betting_round_complete(Game *game) {
             return false;
         }
     }
+
+    return true;
+}
+
+bool advance_stage(Game *game) {
+    if (!betting_round_complete(game)) {
+        return false;
+    }
+
+    switch (game->stage) {
+        case PREFLOP:
+            if (!deal_community_cards(game, 3)) {
+                return false;
+            }
+            game->stage = FLOP;
+            break;
+        
+        case FLOP:
+            if (!deal_community_cards(game, 1)) {
+                return false;
+            }
+            game->stage = TURN;
+            break;
+
+        case TURN:
+            if (!deal_community_cards(game, 1)) {
+                return false;
+            }
+            game->stage = RIVER;
+            break;
+
+        case RIVER:
+            game->stage = SHOWDOWN;
+            return true;
+
+        case SHOWDOWN:
+            return false;
+    }
+
+    start_betting_round(game);
+    set_first_to_act(game, false);
 
     return true;
 }
