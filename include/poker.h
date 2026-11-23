@@ -81,6 +81,16 @@ typedef struct {
 } HandResult;
 
 typedef struct {
+    int player_indices[MAX_PLAYERS];
+    int count;
+} HandGroup;
+
+typedef struct {
+    HandGroup groups[MAX_PLAYERS];
+    int group_count;
+} ShowdownResult;
+
+typedef struct {
     Deck deck;
     Player players[MAX_PLAYERS];
 
@@ -122,5 +132,7 @@ bool advance_turn(Game *game);
 bool betting_round_complete(Game *game);
 bool advance_stage(Game *game);
 HandResult evaluate_hand(Player *player, Card* community_cards);
+int compare_hands(HandResult hand1, HandResult hand2);
+ShowdownResult evaluate_showdown(Game *game);
 
 #endif

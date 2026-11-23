@@ -179,6 +179,47 @@ int main(void) {
 
     printf("Royal flush test passed.\n");
 
+    HandResult high_card = {
+        HIGH_CARD, {ACE, KING, QUEEN, JACK, NINE}
+    };
+
+    HandResult one_pair = {
+        ONE_PAIR, {TWO, ACE, KING, QUEEN, 0}
+    };
+
+    if (compare_hands(one_pair, high_card) != 1) {
+        printf("FAIL: One pair should beat high card\n");
+        return 1;
+    }
+
+    HandResult pair_with_jack = {
+        ONE_PAIR, {ACE, KING, QUEEN, JACK, 0}
+    };
+
+    HandResult pair_with_ten = {
+        ONE_PAIR, {ACE, KING, QUEEN, TEN, 0}
+    };
+
+    if (compare_hands(pair_with_jack, pair_with_ten) != 1) {
+        printf("FAIL: Higher kicker should win\n");
+        return 1;
+    }
+
+    HandResult hand_a = {
+        TWO_PAIR, {KING, QUEEN, ACE, 0, 0}
+    };
+
+    HandResult hand_b = {
+        TWO_PAIR, {KING, QUEEN, ACE, 0, 0}
+    };
+
+    if (compare_hands(hand_a, hand_b) != 0) {
+        printf("FAIL: Identical hands should tie\n");
+        return 1;
+    }
+
+    printf("All hand comparison tests passed!\n");
+
     printf("\nAll hand evaluation tests passed!\n");
 
     return 0;

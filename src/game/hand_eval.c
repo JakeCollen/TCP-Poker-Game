@@ -203,3 +203,77 @@ HandResult evaluate_hand(Player *player, Card *community_cards) {
 
     return result;
 }
+
+int compare_hands(HandResult hand1, HandResult hand2) {
+    if (hand1.rank > hand2.rank) {
+        return 1;
+    }
+
+    if (hand1.rank < hand2.rank) {
+        return -1;
+    }
+
+    for (int i = 0; i < 5; i++) {
+        if (hand1.tiebreakers[i] > hand2.tiebreakers[i]) {
+            return 1;
+        }
+
+        if (hand1.tiebreakers[i] < hand2.tiebreakers[i]) {
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+ShowdownResult evaluate_showdown(Game *game) {
+    ShowdownResult result = {0};
+    HandResult player_hands[MAX_PLAYERS];
+    bool evaluated[MAX_PLAYERS] = {false};
+
+    for (int i = 0; i < game->player_count; i++) {
+        if (game->players[i].active && !game->players[i].folded) {
+            player_hands[i] = evaluate_hand(
+                &game->players[i],
+                game->community_cards
+            );
+            evaluated[i] = true;
+        }
+    }
+
+    while (1) {
+        int best_player = -1;
+
+        for (int i = 0; i < game->player_count; i++) {
+            if (!evaluated[i]) {
+                continue;
+            }
+
+            if (best_player == -1 ||
+                compare_hands(player_hands[i],
+                              player_hands[best_player]) > 0) {
+                best_player = i;
+            }
+        }
+
+        if (best_player == -1) {
+            break;
+        }
+
+        HandGroup *group = &result.groups[result.group_count];
+
+        for (int i = 0; i < game->player_count; i++) {
+            if (evaluated[i] &&
+                compare_hands(player_hands[i],
+                              player_hands[best_player]) == 0) {
+                group->player_indices[group->count] = i;
+                group->count++;
+                evaluated[i] = false;
+            }
+        }
+
+        result.group_count++;
+    }
+
+    return result;
+}
