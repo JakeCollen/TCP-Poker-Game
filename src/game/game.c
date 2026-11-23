@@ -376,3 +376,176 @@ bool advance_stage(Game *game) {
 
     return true;
 }
+
+int calculate_pots(Game *game, Pot pots[MAX_PLAYERS]) {
+    int pot_count = 0;
+    int previous_bet = 0;
+
+    while (1) {
+        int smallest_bet = 0;
+
+        for (int i = 0; i < game->player_count; i++) {
+            int bet = game->players[i].total_bet;
+
+            if (bet > previous_bet &&
+                (smallest_bet == 0 || bet < smallest_bet)) {
+                smallest_bet = bet;
+            }
+        }
+
+        if (smallest_bet == 0) {
+            break;
+        }
+
+        int contributors = 0;
+
+        for (int i = 0; i < game->player_count; i++) {
+            if (game->players[i].total_bet >= smallest_bet) {
+                contributors++;
+            }
+        }
+
+        if (contributors < 2) {
+            break;
+        }
+
+        int contribution = smallest_bet - previous_bet;
+
+        Pot *pot = &pots[pot_count];
+        pot->amount = 0;
+        pot->eligible_count = 0;
+
+        for (int i = 0; i < game->player_count; i++) {
+            int bet = game->players[i].total_bet;
+            int amount = bet - previous_bet;
+
+            if (amount < 0) {
+                amount = 0;
+            }
+
+            if (amount > contribution) {
+                amount = contribution;
+            }
+
+            pot->amount += amount;
+
+            if (bet >= smallest_bet &&
+                !game->players[i].folded &&
+                game->players[i].active) {
+                pot->eligible_players[pot->eligible_count++] = i;
+            }
+        }
+
+        previous_bet = smallest_bet;
+        pot_count++;
+    }
+
+    return pot_count;
+}
+
+void return_uncalled_bets(Game *game) {
+    int highest_bet = 0;
+    int second_highest_bet = 0;
+    int highest_player = -1;
+
+    for (int i = 0; i < game->player_count; i++) {
+        int bet = game->players[i].total_bet;
+
+        if (bet > highest_bet) {
+            second_highest_bet = highest_bet;
+            highest_bet = bet;
+            highest_player = i;
+        } else if (bet > second_highest_bet) {
+            second_highest_bet = bet;
+        }
+    }
+
+    if (highest_player == -1) {
+        return;
+    }
+
+    int refund = highest_bet - second_highest_bet;
+
+    if (refund <= 0) {
+        return;
+    }
+
+    Player *player = &game->players[highest_player];
+
+    player->chips += refund;
+    player->total_bet -= refund;
+    game->pot -= refund;
+}
+
+bool award_pots(Game *game, Pot pots[MAX_PLAYERS], int pot_count, ShowdownResult result) {
+
+    for (int p = 0; p < pot_count; p++) {
+        int winners[MAX_PLAYERS];
+        int winner_count = 0;
+
+        for (int g = 0; g < result.group_count; g++) {
+            winner_count = 0;
+
+            for (int i = 0; i < result.groups[g].count; i++) {
+                int player_index = result.groups[g].player_indices[i];
+
+                for (int j = 0; j < pots[p].eligible_count; j++) {
+                    if (player_index == pots[p].eligible_players[j]) {
+                        winners[winner_count++] = player_index;
+                        break;
+                    }
+                }
+            }
+
+            if (winner_count > 0) {
+                break;
+            }
+        }
+
+        if (winner_count == 0) {
+            return false;
+        }
+
+        int share = pots[p].amount / winner_count;
+        int remainder = pots[p].amount % winner_count;
+
+        for (int i = 0; i < winner_count; i++) {
+            int player_index = winners[i];
+
+            game->players[player_index].chips += share;
+
+            if (remainder > 0) {
+                game->players[player_index].chips++;
+                remainder--;
+            }
+        }
+    }
+
+    game->pot = 0;
+
+    for (int i = 0; i < game->player_count; i++) {
+        game->players[i].total_bet = 0;
+        game->players[i].current_bet = 0;
+    }
+
+    return true;
+}
+
+bool resolve_showdown(Game *game) {
+    if (game->stage != SHOWDOWN) {
+        return false;
+    }
+
+    return_uncalled_bets(game);
+
+    Pot pots[MAX_PLAYERS];
+    int pot_count = calculate_pots(game, pots);
+
+    if (pot_count == 0) {
+        return false;
+    }
+
+    ShowdownResult result = evaluate_showdown(game);
+
+    return award_pots(game, pots, pot_count, result);
+}

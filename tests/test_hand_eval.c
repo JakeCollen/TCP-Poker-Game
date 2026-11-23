@@ -1,6 +1,66 @@
 #include <stdio.h>
 #include "poker.h"
 
+void test_showdown(void) {
+    Game game;
+    initialize_game(&game, 1000, 5, 10);
+
+    add_player(&game, "Jake");
+    add_player(&game, "Player2");
+    add_player(&game, "Player3");
+    add_player(&game, "Player4");
+
+    game.players[0].hole_cards[0] = (Card){HEARTS, ACE};
+    game.players[0].hole_cards[1] = (Card){DIAMONDS, ACE};
+
+    game.players[1].hole_cards[0] = (Card){HEARTS, KING};
+    game.players[1].hole_cards[1] = (Card){DIAMONDS, KING};
+
+    game.players[2].hole_cards[0] = (Card){CLUBS, KING};
+    game.players[2].hole_cards[1] = (Card){SPADES, KING};
+
+    game.players[3].hole_cards[0] = (Card){HEARTS, QUEEN};
+    game.players[3].hole_cards[1] = (Card){DIAMONDS, QUEEN};
+
+    game.community_cards[0] = (Card){CLUBS, SEVEN};
+    game.community_cards[1] = (Card){SPADES, FIVE};
+    game.community_cards[2] = (Card){HEARTS, THREE};
+    game.community_cards[3] = (Card){DIAMONDS, TWO};
+    game.community_cards[4] = (Card){CLUBS, NINE};
+
+    game.community_card_count = 5;
+
+    game.players[1].folded = true;
+
+    ShowdownResult result = evaluate_showdown(&game);
+
+    if (result.group_count != 3) {
+        printf("FAIL: Expected 3 finishing groups, got %d\n",
+               result.group_count);
+        return;
+    }
+
+    if (result.groups[0].count != 1 ||
+        result.groups[0].player_indices[0] != 0) {
+        printf("FAIL: Jake should finish first\n");
+        return;
+    }
+
+    if (result.groups[1].count != 1 ||
+        result.groups[1].player_indices[0] != 2) {
+        printf("FAIL: Player 3 should finish second\n");
+        return;
+    }
+
+    if (result.groups[2].count != 1 ||
+        result.groups[2].player_indices[0] != 3) {
+        printf("FAIL: Player 4 should finish third\n");
+        return;
+    }
+
+    printf("Showdown ranking test passed!\n");
+}
+
 int main(void) {
     Player player;
     Card community[5];
@@ -218,7 +278,9 @@ int main(void) {
         return 1;
     }
 
-    printf("All hand comparison tests passed!\n");
+    printf("All hand comparison tests passed!\n\n");
+
+    test_showdown();
 
     printf("\nAll hand evaluation tests passed!\n");
 

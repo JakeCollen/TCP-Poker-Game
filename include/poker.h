@@ -91,6 +91,12 @@ typedef struct {
 } ShowdownResult;
 
 typedef struct {
+    int amount;
+    int eligible_players[MAX_PLAYERS];
+    int eligible_count;
+} Pot;
+
+typedef struct {
     Deck deck;
     Player players[MAX_PLAYERS];
 
@@ -134,5 +140,9 @@ bool advance_stage(Game *game);
 HandResult evaluate_hand(Player *player, Card* community_cards);
 int compare_hands(HandResult hand1, HandResult hand2);
 ShowdownResult evaluate_showdown(Game *game);
+int calculate_pots(Game *game, Pot pots[MAX_PLAYERS]);
+void return_uncalled_bets(Game *game);
+bool award_pots(Game *game, Pot pots[MAX_PLAYERS], int pot_count, ShowdownResult result);
+bool resolve_showdown(Game *game);
 
 #endif
