@@ -370,5 +370,9 @@ bool advance_stage(Game *game) {
     start_betting_round(game);
     set_first_to_act(game, false);
 
+    if (game->current_player == -1) {
+        return advance_stage(game);
+    }
+
     return true;
 }

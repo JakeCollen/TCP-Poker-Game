@@ -62,6 +62,24 @@ typedef struct {
     bool acted_this_round;
 } Player;
 
+typedef enum {
+    HIGH_CARD,
+    ONE_PAIR,
+    TWO_PAIR,
+    THREE_OF_A_KIND,
+    STRAIGHT,
+    FLUSH,
+    FULL_HOUSE,
+    FOUR_OF_A_KIND,
+    STRAIGHT_FLUSH,
+    ROYAL_FLUSH
+} HandRank;
+
+typedef struct {
+    HandRank rank;
+    int tiebreakers[5];
+} HandResult;
+
 typedef struct {
     Deck deck;
     Player players[MAX_PLAYERS];
@@ -103,5 +121,6 @@ void set_first_to_act(Game *game, bool preflop);
 bool advance_turn(Game *game);
 bool betting_round_complete(Game *game);
 bool advance_stage(Game *game);
+HandResult evaluate_hand(Player *player, Card* community_cards);
 
 #endif
