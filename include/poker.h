@@ -104,6 +104,7 @@ typedef struct {
     Card community_cards[MAX_COMMUNITY_CARDS];
     int community_card_count;
     GameStage stage;
+    bool hand_complete;
 
     int pot;
     int current_player;
@@ -143,6 +144,7 @@ ShowdownResult evaluate_showdown(Game *game);
 int calculate_pots(Game *game, Pot pots[MAX_PLAYERS]);
 void return_uncalled_bets(Game *game);
 bool award_pots(Game *game, Pot pots[MAX_PLAYERS], int pot_count, ShowdownResult result);
+bool resolve_uncontested_hand(Game *game);
 bool resolve_showdown(Game *game);
 
 #endif

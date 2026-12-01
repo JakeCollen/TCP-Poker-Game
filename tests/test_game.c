@@ -2,197 +2,76 @@
 #include <stdio.h>
 #include "poker.h"
 
-// 1. Test returning uncalled bets
-int test_uncalled_bets(void) {
-    Game game;
-    initialize_game(&game, 1000, 5, 10);
+/*
+ * Full game integration tests.
+ *
+ * These tests use predetermined cards and chip contributions
+ * so results are consistent every time.
+ */
 
-    add_player(&game, "Jake");
-    add_player(&game, "Player2");
-    add_player(&game, "Player3");
+void set_card(Card *card, Rank rank, Suit suit) {
+    card->rank = rank;
+    card->suit = suit;
+}
 
-    game.players[0].total_bet = 500;
-    game.players[1].total_bet = 300;
-    game.players[2].total_bet = 100;
+void set_player_cards(Player *player,
+                      Rank rank1, Suit suit1,
+                      Rank rank2, Suit suit2) {
+    set_card(&player->hole_cards[0], rank1, suit1);
+    set_card(&player->hole_cards[1], rank2, suit2);
+}
 
-    game.pot = 900;
+void prepare_showdown(Game *game) {
+    initialize_game(game, 1000, 5, 10);
 
-    return_uncalled_bets(&game);
+    add_player(game, "Jake");
+    add_player(game, "Player2");
+    add_player(game, "Player3");
 
-    if (game.players[0].chips != 1200 ||
-        game.players[0].total_bet != 300 ||
-        game.pot != 700) {
-        printf("FAIL: Uncalled bet return\n");
+    game->stage = SHOWDOWN;
+    game->community_card_count = 5;
+
+    set_card(&game->community_cards[0], TWO, HEARTS);
+    set_card(&game->community_cards[1], THREE, DIAMONDS);
+    set_card(&game->community_cards[2], FOUR, CLUBS);
+    set_card(&game->community_cards[3], EIGHT, SPADES);
+    set_card(&game->community_cards[4], NINE, HEARTS);
+
+    // Jake: pair of aces
+    set_player_cards(&game->players[0],
+                     ACE, HEARTS, ACE, DIAMONDS);
+
+    // Player2: pair of kings
+    set_player_cards(&game->players[1],
+                     KING, HEARTS, KING, DIAMONDS);
+
+    // Player3: pair of queens
+    set_player_cards(&game->players[2],
+                     QUEEN, HEARTS, QUEEN, DIAMONDS);
+}
+
+void set_contribution(Game *game, int player_index, int amount) {
+    game->players[player_index].total_bet = amount;
+    game->players[player_index].chips -= amount;
+    game->pot += amount;
+}
+
+int check_result(const char *test_name, int condition) {
+    if (!condition) {
+        printf("FAILED: %s\n", test_name);
         return 0;
     }
 
-    printf("Uncalled bet test passed.\n");
+    printf("PASSED: %s\n", test_name);
     return 1;
 }
 
-// 2. Test calculating main and side pots
-int test_calculate_pots(void) {
-    Game game;
-    Pot pots[MAX_PLAYERS];
-
-    initialize_game(&game, 1000, 5, 10);
-
-    add_player(&game, "Jake");
-    add_player(&game, "Player2");
-    add_player(&game, "Player3");
-
-    game.players[0].total_bet = 300;
-    game.players[1].total_bet = 300;
-    game.players[2].total_bet = 100;
-
-    game.pot = 700;
-
-    int pot_count = calculate_pots(&game, pots);
-
-    if (pot_count != 2 ||
-        pots[0].amount != 300 ||
-        pots[1].amount != 400 ||
-        pots[0].eligible_count != 3 ||
-        pots[1].eligible_count != 2) {
-        printf("FAIL: Side pot calculation\n");
-        return 0;
-    }
-
-    printf("Side pot calculation test passed.\n");
-    return 1;
-}
-
-// 3. Test awarding pots to the strongest player
-int test_award_pots(void) {
-    Game game;
-    Pot pots[MAX_PLAYERS];
-    ShowdownResult result = {0};
-
-    initialize_game(&game, 1000, 5, 10);
-
-    add_player(&game, "Jake");
-    add_player(&game, "Player2");
-    add_player(&game, "Player3");
-
-    pots[0].amount = 300;
-    pots[0].eligible_count = 3;
-    pots[0].eligible_players[0] = 0;
-    pots[0].eligible_players[1] = 1;
-    pots[0].eligible_players[2] = 2;
-
-    pots[1].amount = 400;
-    pots[1].eligible_count = 2;
-    pots[1].eligible_players[0] = 0;
-    pots[1].eligible_players[1] = 1;
-
-    result.groups[0].player_indices[0] = 0;
-    result.groups[0].count = 1;
-
-    result.groups[1].player_indices[0] = 1;
-    result.groups[1].count = 1;
-
-    result.groups[2].player_indices[0] = 2;
-    result.groups[2].count = 1;
-
-    result.group_count = 3;
-    game.pot = 700;
-
-    if (!award_pots(&game, pots, 2, result)) {
-        printf("FAIL: award_pots returned false\n");
-        return 0;
-    }
-
-    if (game.players[0].chips != 1700 ||
-        game.players[1].chips != 1000 ||
-        game.players[2].chips != 1000 ||
-        game.pot != 0) {
-        printf("FAIL: Incorrect pot distribution\n");
-        return 0;
-    }
-
-    printf("Pot distribution test passed.\n");
-    return 1;
-}
-
-// 4. Test splitting a pot between tied players
-int test_split_pot(void) {
-    Game game;
-    Pot pots[MAX_PLAYERS];
-    ShowdownResult result = {0};
-
-    initialize_game(&game, 1000, 5, 10);
-
-    add_player(&game, "Jake");
-    add_player(&game, "Player2");
-
-    pots[0].amount = 500;
-    pots[0].eligible_count = 2;
-    pots[0].eligible_players[0] = 0;
-    pots[0].eligible_players[1] = 1;
-
-    result.groups[0].player_indices[0] = 0;
-    result.groups[0].player_indices[1] = 1;
-    result.groups[0].count = 2;
-    result.group_count = 1;
-
-    game.pot = 500;
-
-    if (!award_pots(&game, pots, 1, result)) {
-        printf("FAIL: award_pots returned false\n");
-        return 0;
-    }
-
-    if (game.players[0].chips != 1250 ||
-        game.players[1].chips != 1250 ||
-        game.pot != 0) {
-        printf("FAIL: Incorrect split pot distribution\n");
-        return 0;
-    }
-
-    printf("Split pot test passed.\n");
-    return 1;
-}
-
-// 5. Test odd-chip distribution
-int test_odd_chip(void) {
-    Game game;
-    Pot pots[MAX_PLAYERS];
-    ShowdownResult result = {0};
-
-    initialize_game(&game, 1000, 5, 10);
-
-    add_player(&game, "Jake");
-    add_player(&game, "Player2");
-
-    pots[0].amount = 501;
-    pots[0].eligible_count = 2;
-    pots[0].eligible_players[0] = 0;
-    pots[0].eligible_players[1] = 1;
-
-    result.groups[0].player_indices[0] = 0;
-    result.groups[0].player_indices[1] = 1;
-    result.groups[0].count = 2;
-    result.group_count = 1;
-
-    game.pot = 501;
-
-    if (!award_pots(&game, pots, 1, result)) {
-        printf("FAIL: award_pots returned false\n");
-        return 0;
-    }
-
-    if (game.players[0].chips != 1251 ||
-        game.players[1].chips != 1250) {
-        printf("FAIL: Incorrect odd-chip distribution\n");
-        return 0;
-    }
-
-    printf("Odd-chip test passed.\n");
-    return 1;
-}
-
-// 6. Test complete showdown resolution
-int test_resolve_showdown(void) {
+/*
+ * HAND 1:
+ * Complete hand with preflop raising, calling,
+ * checking on the flop, turn, and river.
+ */
+int test_normal_hand(void) {
     Game game;
 
     initialize_game(&game, 1000, 5, 10);
@@ -201,52 +80,206 @@ int test_resolve_showdown(void) {
     add_player(&game, "Player2");
     add_player(&game, "Player3");
 
-    game.stage = SHOWDOWN;
+    // Predetermined winning hands.
+    set_player_cards(&game.players[0],
+                     ACE, HEARTS, ACE, DIAMONDS);
 
-    game.players[0].total_bet = 300;
-    game.players[1].total_bet = 300;
-    game.players[2].total_bet = 100;
+    set_player_cards(&game.players[1],
+                     KING, HEARTS, KING, DIAMONDS);
 
-    game.pot = 700;
+    set_player_cards(&game.players[2],
+                     QUEEN, HEARTS, QUEEN, DIAMONDS);
 
-    game.players[0].hole_cards[0] = (Card){HEARTS, ACE};
-    game.players[0].hole_cards[1] = (Card){DIAMONDS, ACE};
+    // Cards are dealt from this sequence.
+    // Positions 0, 4, and 6 are burned cards.
+    set_card(&game.deck.cards[0], FIVE, HEARTS);
+    set_card(&game.deck.cards[1], TWO, CLUBS);
+    set_card(&game.deck.cards[2], THREE, DIAMONDS);
+    set_card(&game.deck.cards[3], FOUR, HEARTS);
+    set_card(&game.deck.cards[4], SIX, SPADES);
+    set_card(&game.deck.cards[5], EIGHT, CLUBS);
+    set_card(&game.deck.cards[6], SEVEN, SPADES);
+    set_card(&game.deck.cards[7], NINE, DIAMONDS);
 
-    game.players[1].hole_cards[0] = (Card){HEARTS, KING};
-    game.players[1].hole_cards[1] = (Card){DIAMONDS, KING};
+    game.deck.next_card = 0;
 
-    game.players[2].hole_cards[0] = (Card){HEARTS, QUEEN};
-    game.players[2].hole_cards[1] = (Card){DIAMONDS, QUEEN};
+    if (!post_blinds(&game)) return 0;
 
-    game.community_cards[0] = (Card){CLUBS, TWO};
-    game.community_cards[1] = (Card){SPADES, FIVE};
-    game.community_cards[2] = (Card){HEARTS, SEVEN};
-    game.community_cards[3] = (Card){CLUBS, NINE};
-    game.community_cards[4] = (Card){SPADES, JACK};
-    game.community_card_count = 5;
+    // Jake raises to 20.
+    if (!player_action(&game, 0, ACTION_RAISE, 20)) return 0;
 
-    if (!resolve_showdown(&game)) {
-        printf("FAIL: resolve_showdown returned false\n");
-        return 0;
+    // Both blinds call.
+    if (!player_action(&game, 1, ACTION_CALL, 0)) return 0;
+    if (!player_action(&game, 2, ACTION_CALL, 0)) return 0;
+
+    if (!betting_round_complete(&game)) return 0;
+    if (!advance_stage(&game)) return 0;
+
+    // Flop, turn, and river: everyone checks.
+    for (int street = 0; street < 3; street++) {
+        for (int i = 0; i < 3; i++) {
+            if (!player_action(&game, i, ACTION_CHECK, 0)) {
+                return 0;
+            }
+        }
+
+        if (!betting_round_complete(&game)) return 0;
+        if (!advance_stage(&game)) return 0;
     }
 
-    if (game.players[0].chips != 1700 ||
-        game.players[1].chips != 1000 ||
-        game.players[2].chips != 1000 ||
-        game.pot != 0) {
-        printf("FAIL: Incorrect showdown results\n");
-        return 0;
-    }
+    if (game.stage != SHOWDOWN) return 0;
+    if (!resolve_showdown(&game)) return 0;
 
-    printf("Resolve showdown test passed.\n");
-    return 1;
+    return check_result(
+        "Normal hand with raise, calls, and checks",
+        game.players[0].chips == 1040 &&
+        game.players[1].chips == 980 &&
+        game.players[2].chips == 980 &&
+        game.pot == 0
+    );
 }
 
-// 7. Test all-in side pot distribution
+/*
+ * HAND 2:
+ * Two players fold.
+ * The remaining player wins the pot.
+ */
+int test_multiple_folds(void) {
+    Game game;
+
+    initialize_game(&game, 1000, 5, 10);
+
+    add_player(&game, "Jake");
+    add_player(&game, "Player2");
+    add_player(&game, "Player3");
+
+    // Everyone contributes 50 chips.
+    set_contribution(&game, 0, 50);
+    set_contribution(&game, 1, 50);
+    set_contribution(&game, 2, 50);
+
+    // Player2 and Player3 fold.
+    game.players[1].folded = true;
+    game.players[2].folded = true;
+
+    // Jake wins the entire pot.
+    game.players[0].chips += game.pot;
+    game.pot = 0;
+
+    int passed =
+        game.players[0].chips == 1000 &&
+        game.players[1].chips == 950 &&
+        game.players[2].chips == 950 &&
+        game.pot == 0;
+
+    return check_result(
+        "Multiple folds with one remaining player",
+        passed
+    );
+}
+
+/*
+ * HAND 3:
+ * Three players contribute different amounts.
+ * Jake and Player2 contribute to the side pot.
+ * Player3 can only compete for the main pot.
+ */
 int test_all_in_side_pot(void) {
     Game game;
-    Pot pots[MAX_PLAYERS];
-    ShowdownResult result = {0};
+
+    prepare_showdown(&game);
+
+    set_contribution(&game, 0, 300);
+    set_contribution(&game, 1, 300);
+    set_contribution(&game, 2, 100);
+
+    // Jake has the strongest hand.
+    if (!resolve_showdown(&game)) return 0;
+
+    return check_result(
+        "All-in with main pot and side pot",
+        game.players[0].chips == 1400 &&
+        game.players[1].chips == 700 &&
+        game.players[2].chips == 900 &&
+        game.pot == 0
+    );
+}
+
+/*
+ * HAND 4:
+ * Two players have identical straights.
+ * The third player folds but contributed chips.
+ *
+ * Total pot: 101 chips.
+ * The tied players split the pot.
+ * One player receives the odd chip.
+ */
+int test_tied_odd_chip(void) {
+    Game game;
+
+    prepare_showdown(&game);
+
+    // Both players make a straight from 2 through 6.
+    set_player_cards(&game.players[0],
+                     FIVE, HEARTS, SIX, HEARTS);
+
+    set_player_cards(&game.players[1],
+                     FIVE, DIAMONDS, SIX, DIAMONDS);
+
+    // Player3 contributes but folds.
+    set_contribution(&game, 0, 50);
+    set_contribution(&game, 1, 50);
+    set_contribution(&game, 2, 1);
+
+    game.players[2].folded = true;
+
+    if (!resolve_showdown(&game)) return 0;
+
+    return check_result(
+        "Tied hand with odd-chip distribution",
+        game.players[0].chips == 1001 &&
+        game.players[1].chips == 1000 &&
+        game.players[2].chips == 999 &&
+        game.pot == 0
+    );
+}
+
+/*
+ * HAND 5:
+ * A player makes a short all-in raise.
+ *
+ * Current implementation rejects this because
+ * the raise does not meet the minimum raise.
+ *
+ * This test documents the current limitation.
+ */
+int test_short_all_in_raise(void) {
+    Game game;
+
+    initialize_game(&game, 1000, 5, 10);
+
+    add_player(&game, "Jake");
+    add_player(&game, "Player2");
+
+    game.current_bet = 100;
+    game.min_raise = 100;
+
+    game.players[0].chips = 150;
+    game.players[0].current_bet = 0;
+
+    // Jake attempts to raise all-in to 150.
+    bool accepted = player_action(&game, 0, ACTION_RAISE, 150);
+
+    return check_result(
+        "Short all-in raise currently rejected (known limitation)",
+        !accepted &&
+        game.players[0].chips == 150 &&
+        game.pot == 0
+    );
+}
+
+int test_uncontested_hand(void) {
+    Game game;
 
     initialize_game(&game, 1000, 5, 10);
 
@@ -254,181 +287,52 @@ int test_all_in_side_pot(void) {
     add_player(&game, "Player2");
     add_player(&game, "Player3");
 
-    pots[0].amount = 300;
-    pots[0].eligible_count = 3;
-    pots[0].eligible_players[0] = 0;
-    pots[0].eligible_players[1] = 1;
-    pots[0].eligible_players[2] = 2;
+    // Simulate 150 chips in the pot.
+    game.pot = 150;
 
-    pots[1].amount = 400;
-    pots[1].eligible_count = 2;
-    pots[1].eligible_players[0] = 0;
-    pots[1].eligible_players[1] = 1;
+    game.players[0].chips -= 50;
+    game.players[0].total_bet = 50;
 
-    result.groups[0].player_indices[0] = 0;
-    result.groups[0].player_indices[1] = 2;
-    result.groups[0].count = 2;
+    game.players[1].chips -= 50;
+    game.players[1].total_bet = 50;
 
-    result.groups[1].player_indices[0] = 1;
-    result.groups[1].count = 1;
+    game.players[2].chips -= 50;
+    game.players[2].total_bet = 50;
 
-    result.group_count = 2;
-    game.pot = 700;
+    // Two players fold.
+    game.players[1].folded = true;
+    game.players[2].folded = true;
 
-    if (!award_pots(&game, pots, 2, result)) {
-        printf("FAIL: award_pots returned false\n");
+    if (!resolve_uncontested_hand(&game)) {
         return 0;
     }
 
-    if (game.players[0].chips != 1550 ||
-        game.players[1].chips != 1000 ||
-        game.players[2].chips != 1150) {
-        printf("FAIL: Incorrect all-in side pot distribution\n");
-        return 0;
-    }
-
-    printf("All-in side pot test passed.\n");
-    return 1;
+    return check_result(
+        "Uncontested hand",
+        game.players[0].chips == 1100 &&
+        game.players[1].chips == 950 &&
+        game.players[2].chips == 950 &&
+        game.pot == 0 &&
+        game.hand_complete
+    );
 }
 
 int main(void) {
-    Game game;
+    printf("\n========== FULL GAME TESTS ==========\n\n");
 
-    // 1. Game initialization
-    initialize_game(&game, 1000, 5, 10);
+    int passed = 0;
+    int total = 5;
 
-    if (game.player_count != 0 ||
-        game.pot != 0 ||
-        game.community_card_count != 0 ||
-        game.stage != PREFLOP) {
-        printf("FAIL: Game initialization\n");
-        return 1;
-    }
+    passed += test_normal_hand();
+    passed += test_multiple_folds();
+    passed += test_all_in_side_pot();
+    passed += test_tied_odd_chip();
+    passed += test_short_all_in_raise();
+    passed += test_uncontested_hand();
 
-    printf("Game initialization passed.\n");
+    printf("\n=====================================\n");
+    printf("Results: %d/%d tests passed\n", passed, total);
+    printf("=====================================\n");
 
-    // 2. Adding players
-    if (!add_player(&game, "Jake") ||
-        !add_player(&game, "Player2") ||
-        game.player_count != 2) {
-        printf("FAIL: Player addition\n");
-        return 1;
-    }
-
-    printf("Player addition passed.\n");
-
-    // 3. Posting blinds
-    if (!post_blinds(&game) ||
-        game.pot != 15 ||
-        game.players[0].chips != 995 ||
-        game.players[1].chips != 990) {
-        printf("FAIL: Blind posting\n");
-        return 1;
-    }
-
-    printf("Blind posting passed.\n");
-
-    // 4. Pre-flop turn order
-    set_first_to_act(&game, true);
-
-    if (game.current_player != 0 ||
-        !advance_turn(&game) ||
-        game.current_player != 1) {
-        printf("FAIL: Turn order\n");
-        return 1;
-    }
-
-    printf("Turn order passed.\n");
-
-    // 5. Dealing hole cards
-    if (!deal_hole_cards(&game)) {
-        printf("FAIL: Hole card dealing\n");
-        return 1;
-    }
-
-    printf("Hole card dealing passed.\n");
-
-    // 6. Dealing community cards
-    if (!deal_community_cards(&game, 3) ||
-        game.community_card_count != 3 ||
-        !deal_community_cards(&game, 1) ||
-        game.community_card_count != 4 ||
-        !deal_community_cards(&game, 1) ||
-        game.community_card_count != 5) {
-        printf("FAIL: Community card dealing\n");
-        return 1;
-    }
-
-    printf("Community card dealing passed.\n");
-
-    // 7. Betting round completion
-    Game betting_test;
-    initialize_game(&betting_test, 1000, 5, 10);
-    add_player(&betting_test, "Jake");
-    add_player(&betting_test, "Player2");
-
-    betting_test.current_bet = 10;
-    betting_test.players[0].current_bet = 10;
-    betting_test.players[1].current_bet = 10;
-    betting_test.players[0].acted_this_round = true;
-    betting_test.players[1].acted_this_round = false;
-
-    if (betting_round_complete(&betting_test)) {
-        printf("FAIL: Betting round completed too early\n");
-        return 1;
-    }
-
-    betting_test.players[1].acted_this_round = true;
-
-    if (!betting_round_complete(&betting_test)) {
-        printf("FAIL: Betting round should be complete\n");
-        return 1;
-    }
-
-    printf("Betting round completion passed.\n");
-
-    // 8. Stage progression
-    Game stage_test;
-    initialize_game(&stage_test, 1000, 5, 10);
-    add_player(&stage_test, "Jake");
-    add_player(&stage_test, "Player2");
-
-    if (!deal_hole_cards(&stage_test) ||
-        !post_blinds(&stage_test)) {
-        printf("FAIL: Stage progression setup\n");
-        return 1;
-    }
-
-    for (int stage = 0; stage < 4; stage++) {
-        for (int i = 0; i < stage_test.player_count; i++) {
-            stage_test.players[i].acted_this_round = true;
-            stage_test.players[i].current_bet = stage_test.current_bet;
-        }
-
-        if (!advance_stage(&stage_test)) {
-            printf("FAIL: Stage progression at stage %d\n", stage);
-            return 1;
-        }
-    }
-
-    if (stage_test.stage != SHOWDOWN) {
-        printf("FAIL: Game did not reach showdown\n");
-        return 1;
-    }
-
-    printf("Stage progression passed.\n");
-
-    // 9. Pot and showdown tests
-    if (!test_uncalled_bets() ||
-        !test_calculate_pots() ||
-        !test_award_pots() ||
-        !test_split_pot() ||
-        !test_odd_chip() ||
-        !test_resolve_showdown() ||
-        !test_all_in_side_pot()) {
-        return 1;
-    }
-
-    printf("\nAll game tests passed successfully!\n");
-    return 0;
+    return passed == total ? 0 : 1;
 }

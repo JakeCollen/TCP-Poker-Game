@@ -6,6 +6,7 @@ void initialize_game(Game *game, int starting_chips, int small_blind, int big_bl
     initialize_deck(&game->deck);
 
     game->stage = PREFLOP;
+    game->hand_complete = false;
     game->player_count = 0;
     game->community_card_count = 0;
     game->pot = 0;
@@ -135,6 +136,7 @@ bool player_action(Game *game, int player_index, ActionType action, int raise_am
         case ACTION_FOLD:
             player->folded = true;
             player->acted_this_round = true;
+            resolve_uncontested_hand(game);
             return true;
         
         case ACTION_CHECK:
@@ -527,6 +529,39 @@ bool award_pots(Game *game, Pot pots[MAX_PLAYERS], int pot_count, ShowdownResult
         game->players[i].total_bet = 0;
         game->players[i].current_bet = 0;
     }
+
+    return true;
+}
+
+bool resolve_uncontested_hand(Game *game) {
+    int remaining_players = 0;
+    int winner_index = -1;
+
+    for (int i=0; i < game->player_count; i++) {
+        Player *player = &game->players[i];
+
+        if (player->active && !player->folded) {
+            remaining_players++;
+            winner_index = i;
+        }
+    }
+
+    if (remaining_players != 1) {
+        return false;
+    }
+
+    game->players[winner_index].chips += game->pot;
+
+    game->pot = 0;
+
+    for (int i = 0; i < game->player_count; i++) {
+        game->players[i].current_bet = 0;
+        game->players[i].total_bet = 0;
+        game->players[i].acted_this_round = false;
+    }
+
+    game->hand_complete = true;
+    game->current_player = -1;
 
     return true;
 }
