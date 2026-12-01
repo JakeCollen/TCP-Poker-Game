@@ -126,7 +126,7 @@ bool player_action(Game *game, int player_index, ActionType action, int raise_am
         return false;
     }
 
-    if (player->acted_this_round) {
+    if (player->acted_this_round && player->current_bet == game->current_bet) {
         return false;
     }
 
@@ -168,31 +168,44 @@ bool player_action(Game *game, int player_index, ActionType action, int raise_am
                 return false;
             }
 
+            if (player->acted_this_round) {
+                return false;
+            }
+
             int amount_to_add = raise_amount - player->current_bet;
 
             if (amount_to_add > player->chips) {
                 return false;
             }
 
-            if (raise_amount - game->current_bet < game->min_raise) {
+            int raise_increment = raise_amount - game->current_bet;
+
+            bool full_raise = raise_increment >= game->min_raise;
+            bool short_all_in = amount_to_add == player->chips;
+
+            if (!full_raise && !short_all_in) {
                 return false;
             }
-
-            int raise_increment = raise_amount - game->current_bet;
 
             player->chips -= amount_to_add;
             player->current_bet = raise_amount;
             player->total_bet += amount_to_add;
             game->pot += amount_to_add;
 
-            game->min_raise = raise_increment;
             game->current_bet = raise_amount;
-
             player->acted_this_round = true;
 
-            for (int i = 0; i < game->player_count; i++) {
-                if (i != player_index && game->players[i].active && !game->players[i].folded) {
-                    game->players[i].acted_this_round = false;
+            if (full_raise) {
+                game->min_raise = raise_increment;
+
+                for (int i = 0; i < game->player_count; i++) {
+                    if (i != player_index &&
+                        game->players[i].active &&
+                        !game->players[i].folded &&
+                        game->players[i].chips > 0) {
+
+                        game->players[i].acted_this_round = false;
+                    }
                 }
             }
 

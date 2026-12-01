@@ -244,15 +244,6 @@ int test_tied_odd_chip(void) {
     );
 }
 
-/*
- * HAND 5:
- * A player makes a short all-in raise.
- *
- * Current implementation rejects this because
- * the raise does not meet the minimum raise.
- *
- * This test documents the current limitation.
- */
 int test_short_all_in_raise(void) {
     Game game;
 
@@ -267,14 +258,17 @@ int test_short_all_in_raise(void) {
     game.players[0].chips = 150;
     game.players[0].current_bet = 0;
 
-    // Jake attempts to raise all-in to 150.
+    // Jake attempts to go all-in for 150.
     bool accepted = player_action(&game, 0, ACTION_RAISE, 150);
 
     return check_result(
-        "Short all-in raise currently rejected (known limitation)",
-        !accepted &&
-        game.players[0].chips == 150 &&
-        game.pot == 0
+        "Short all-in raise accepted",
+        accepted &&
+        game.players[0].chips == 0 &&
+        game.players[0].current_bet == 150 &&
+        game.players[0].total_bet == 150 &&
+        game.current_bet == 150 &&
+        game.min_raise == 100
     );
 }
 
