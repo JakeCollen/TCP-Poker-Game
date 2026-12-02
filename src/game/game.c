@@ -116,6 +116,10 @@ bool deal_community_cards(Game *game, int count) {
 }
 
 bool player_action(Game *game, int player_index, ActionType action, int raise_amount) {
+    if (game->hand_complete) {
+        return false;
+    }
+
     if (player_index < 0 || player_index >= game->player_count) {
         return false;
     }
@@ -348,6 +352,10 @@ bool betting_round_complete(Game *game) {
 }
 
 bool advance_stage(Game *game) {
+    if (game->hand_complete) {
+        return false;
+    }
+
     if (!betting_round_complete(game)) {
         return false;
     }
@@ -580,7 +588,7 @@ bool resolve_uncontested_hand(Game *game) {
 }
 
 bool resolve_showdown(Game *game) {
-    if (game->stage != SHOWDOWN) {
+    if (game->stage != SHOWDOWN || game->hand_complete) {
         return false;
     }
 
@@ -595,5 +603,12 @@ bool resolve_showdown(Game *game) {
 
     ShowdownResult result = evaluate_showdown(game);
 
-    return award_pots(game, pots, pot_count, result);
+    if (!award_pots(game, pots, pot_count, result)) {
+        return false;
+    }
+
+    game->hand_complete = true;
+    game->current_player = -1;
+
+    return true;
 }
