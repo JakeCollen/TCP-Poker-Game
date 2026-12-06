@@ -147,4 +147,24 @@ bool award_pots(Game *game, Pot pots[MAX_PLAYERS], int pot_count, ShowdownResult
 bool resolve_uncontested_hand(Game *game);
 bool resolve_showdown(Game *game);
 
+/* ---- Hand flow helpers (betting.c) ---- */
+
+typedef enum {
+    STEP_ACTION_NEEDED,   /* game->current_player must act */
+    STEP_NEW_STREET,      /* betting finished, next street dealt; step again */
+    STEP_SHOWDOWN,        /* betting finished on the river; call resolve_showdown */
+    STEP_HAND_COMPLETE,   /* everyone else folded; pot already awarded */
+    STEP_ERROR
+} StepResult;
+
+int  count_can_act(const Game *game);
+bool player_needs_to_act(const Game *game, int player_index);
+bool betting_over(Game *game);
+bool advance_to_next_actor(Game *game);
+StepResult step_hand(Game *game);
+void get_blind_positions(const Game *game, int *small_blind, int *big_blind);
+bool start_hand(Game *game);
+bool force_fold(Game *game, int player_index);
+int  prepare_next_hand(Game *game, int owner[MAX_PLAYERS]);
+
 #endif
