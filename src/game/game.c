@@ -1,7 +1,20 @@
+/*
+ * game.c
+ *
+ * The core No-Limit Hold'em rules: setting up the table, dealing, checking
+ * whether a fold/check/call/raise is legal, moving between streets, and
+ * paying out the pot (including side pots) at the end of a hand.
+ *
+ * This file only changes the Game struct. It never sends anything over the
+ * network; the server calls these functions and then tells players what
+ * happened.
+ */
 #include <string.h>
 #include <stdio.h>
 #include "poker.h"
 
+/* Reset the table to an empty, unstarted state. Called when a new game
+ * begins (server.c: lobby_reset). */
 void initialize_game(Game *game, int starting_chips, int small_blind, int big_blind) {
     initialize_deck(&game->deck);
 
@@ -18,6 +31,7 @@ void initialize_game(Game *game, int starting_chips, int small_blind, int big_bl
     game->big_blind = big_blind;
 
     game->current_bet = 0;
+    // Until someone raises, the minimum raise is one big blind.
     game->min_raise = big_blind;
 
     for (int i = 0; i < MAX_COMMUNITY_CARDS; i++) {
@@ -36,6 +50,8 @@ void initialize_game(Game *game, int starting_chips, int small_blind, int big_bl
     } 
 }
 
+/* Seat a new player at the next free index with a full stack.
+ * Returns false if the table is full or the name is empty. */
 bool add_player(Game *game, const char* name) {
     if (game->player_count >= MAX_PLAYERS) {
         return false;
@@ -47,6 +63,8 @@ bool add_player(Game *game, const char* name) {
 
     Player *player = &game->players[game->player_count];
 
+    // Copy the name safely: strncpy plus a manual terminator, so a long name
+    // cannot overflow the buffer.
     strncpy(player->name, name, sizeof(player->name) - 1);
     player->name[sizeof(player->name) - 1] = '\0';
 
@@ -62,6 +80,8 @@ bool add_player(Game *game, const char* name) {
     return true;
 }
 
+/* Shuffle, then deal two private cards to every player, one at a time
+ * around the table (like a real dealer). */
 bool deal_hole_cards(Game *game) {
     if (game->player_count < 2) {
         return false;
@@ -71,6 +91,7 @@ bool deal_hole_cards(Game *game) {
 
     game->deck.next_card = 0;
 
+    // First card to everyone, then the second card to everyone.
     for (int round = 0; round < HOLE_CARDS; round++) {
         for (int i = 0; i < game->player_count; i++) {
             if (!deal_card(&game->deck, &game->players[i].hole_cards[round])) {
@@ -82,6 +103,9 @@ bool deal_hole_cards(Game *game) {
     return true;
 }
 
+/* Deal the flop (count == 3) or the turn/river (count == 1).
+ * The checks make sure cards come out in the right order: the flop only on
+ * an empty board, the turn/river only after the flop. */
 bool deal_community_cards(Game *game, int count) {
     if (count != 3 && count != 1) {
         return false;
@@ -99,6 +123,7 @@ bool deal_community_cards(Game *game, int count) {
         return false;
     }
 
+    // Burn one card face down before each street, as in a real casino.
     Card burned_card;
     if (!deal_card(&game->deck, &burned_card)) {
         return false;
@@ -115,6 +140,18 @@ bool deal_community_cards(Game *game, int count) {
     return true;
 }
 
+/*
+ * Apply one player's decision, if it is legal. Returns false (and changes
+ * nothing) when it is not; server.c then explains why to the player.
+ *
+ * raise_amount is the TOTAL the player wants to have bet on this street
+ * ("raise to 60"), not the extra amount on top.
+ *
+ * Key fields:
+ *   game->current_bet    the bet everyone must match on this street
+ *   player->current_bet  what this player has put in on this street
+ *   amount_to_call       the difference between the two
+ */
 bool player_action(Game *game, int player_index, ActionType action, int raise_amount) {
     if (game->hand_complete) {
         return false;
@@ -130,6 +167,7 @@ bool player_action(Game *game, int player_index, ActionType action, int raise_am
         return false;
     }
 
+    // Already acted and nobody has raised since: nothing more to do.
     if (player->acted_this_round && player->current_bet == game->current_bet) {
         return false;
     }
@@ -140,10 +178,12 @@ bool player_action(Game *game, int player_index, ActionType action, int raise_am
         case ACTION_FOLD:
             player->folded = true;
             player->acted_this_round = true;
+            // If only one player is left, they win the pot right away.
             resolve_uncontested_hand(game);
             return true;
         
         case ACTION_CHECK:
+            // You can only check when there is nothing to call.
             if (amount_to_call != 0) {
                 return false;
             }
@@ -152,14 +192,17 @@ bool player_action(Game *game, int player_index, ActionType action, int raise_am
             return true;
 
         case ACTION_CALL:
+            // You can only call when there is something to call.
             if (amount_to_call <= 0) {
                 return false;
             }
 
+            // Not enough chips to call in full: call all-in for what they have.
             if (amount_to_call > player->chips) {
                 amount_to_call = player->chips;
             }
 
+            // Move the chips from the player into the pot.
             player->chips -= amount_to_call;
             player->current_bet += amount_to_call;
             player->total_bet += amount_to_call;
@@ -168,20 +211,26 @@ bool player_action(Game *game, int player_index, ActionType action, int raise_am
             return true;
 
         case ACTION_RAISE: {
+            // A raise must be bigger than the current bet.
             if (raise_amount <= game->current_bet) {
                 return false;
             }
 
+            // Someone went all-in for less than a full raise, so betting was not
+            // "reopened": players who already acted may only call or fold.
             if (player->acted_this_round) {
                 return false;
             }
 
+            // Chips needed on top of what this player already bet this street.
             int amount_to_add = raise_amount - player->current_bet;
 
             if (amount_to_add > player->chips) {
                 return false;
             }
 
+            // How much this raises the bet by. A legal raise must be at least as big
+            // as the last raise (min_raise), unless the player is going all-in.
             int raise_increment = raise_amount - game->current_bet;
 
             bool full_raise = raise_increment >= game->min_raise;
@@ -199,6 +248,8 @@ bool player_action(Game *game, int player_index, ActionType action, int raise_am
             game->current_bet = raise_amount;
             player->acted_this_round = true;
 
+            // A full raise sets the new minimum raise and "reopens" the betting:
+            // everyone else who can still bet must act again.
             if (full_raise) {
                 game->min_raise = raise_increment;
 
@@ -221,6 +272,7 @@ bool player_action(Game *game, int player_index, ActionType action, int raise_am
     }
 }
 
+/* Start a new street: nobody has bet or acted yet. */
 void start_betting_round(Game *game) {
     game->current_bet = 0;
     game->min_raise = game->big_blind;
@@ -231,6 +283,8 @@ void start_betting_round(Game *game) {
     }
 }
 
+/* Take the forced small and big blind bets at the start of a hand.
+ * A player who cannot afford a blind posts what they have (all-in). */
 bool post_blinds(Game *game) {
     if (game->player_count < 2) {
         return false;
@@ -276,6 +330,15 @@ bool post_blinds(Game *game) {
     return true;
 }
 
+/*
+ * Decide who acts first on this street:
+ *   - preflop, heads-up (2 players): the dealer, who is also the small blind
+ *   - preflop, 3+ players: the seat after the big blind ("under the gun"),
+ *     which is dealer + 3
+ *   - after the flop: the first seat after the dealer
+ * Then skip anyone who has folded or is all-in. current_player = -1 means
+ * nobody can act (everyone left is all-in).
+ */
 void set_first_to_act(Game *game, bool preflop) {
     int start_position;
 
@@ -288,6 +351,7 @@ void set_first_to_act(Game *game, bool preflop) {
     }
 
     for (int i=0; i < game->player_count; i++) {
+        // The % wraps around the table: after the last seat comes seat 0.
         int position = (start_position + i) % game->player_count;
         Player *player = &game->players[position];
 
@@ -300,6 +364,8 @@ void set_first_to_act(Game *game, bool preflop) {
     game->current_player = -1;
 }
 
+/* Move current_player to the next seat that can still act (not folded,
+ * not all-in), going clockwise. Returns false if there is nobody. */
 bool advance_turn(Game *game) {
     if (game->player_count < 2 || game->current_player < 0) {
         return false;
@@ -320,6 +386,8 @@ bool advance_turn(Game *game) {
     return false;
 }
 
+/* The street is over when every player who can still bet has acted AND
+ * has matched the current bet. Folded and all-in players are skipped. */
 bool betting_round_complete(Game *game) {
     for (int i = 0; i < game->player_count; i++) {
         Player *player = &game->players[i];
@@ -344,6 +412,13 @@ bool betting_round_complete(Game *game) {
     return true;
 }
 
+/*
+ * Betting on this street is finished: deal the next street's cards and
+ * start a new betting round. After the river, move to SHOWDOWN.
+ *
+ * If everyone left is all-in, nobody can bet, so it calls itself again to
+ * run out the remaining cards straight to the showdown.
+ */
 bool advance_stage(Game *game) {
     if (game->hand_complete) {
         return false;
@@ -387,12 +462,27 @@ bool advance_stage(Game *game) {
     set_first_to_act(game, false);
 
     if (game->current_player == -1) {
+        // Nobody can act: deal the next street immediately.
         return advance_stage(game);
     }
 
     return true;
 }
 
+/*
+ * Split the chips in the middle into a main pot and side pots.
+ *
+ * Side pots exist because an all-in player can only win as much from each
+ * opponent as they put in themselves. Example: Ana is all-in for 100, Ben
+ * and Cal each bet 300.
+ *   Main pot: 100 from each of the 3 = 300   (Ana, Ben, Cal can win it)
+ *   Side pot: 200 more from Ben and Cal = 400 (only Ben and Cal can win it)
+ *
+ * Method: take the bet levels from smallest to largest. Each level makes one
+ * pot, holding everyone's chips between the previous level and this one.
+ * Only players who reached that level and have not folded may win it.
+ * Folded players' chips still count toward the pots they paid into.
+ */
 int calculate_pots(Game *game, Pot pots[MAX_PLAYERS]) {
     int pot_count = 0;
     int previous_bet = 0;
@@ -409,6 +499,7 @@ int calculate_pots(Game *game, Pot pots[MAX_PLAYERS]) {
             }
         }
 
+        // No bet above the previous level: every chip has been assigned.
         if (smallest_bet == 0) {
             break;
         }
@@ -421,6 +512,8 @@ int calculate_pots(Game *game, Pot pots[MAX_PLAYERS]) {
             }
         }
 
+        // Only one player bet this much: no one called it, so it is not a pot
+        // (return_uncalled_bets already gave that excess back).
         if (contributors < 2) {
             break;
         }
@@ -445,6 +538,7 @@ int calculate_pots(Game *game, Pot pots[MAX_PLAYERS]) {
 
             pot->amount += amount;
 
+            // Eligible to win this pot: paid the full level and still in the hand.
             if (bet >= smallest_bet &&
                 !game->players[i].folded &&
                 game->players[i].active) {
@@ -459,6 +553,11 @@ int calculate_pots(Game *game, Pot pots[MAX_PLAYERS]) {
     return pot_count;
 }
 
+/*
+ * If one player bet more than anyone else could call (e.g. bet 500 when the
+ * only caller had 200 left), the extra 300 was never matched. It goes back
+ * to the bettor instead of into a pot.
+ */
 void return_uncalled_bets(Game *game) {
     int highest_bet = 0;
     int second_highest_bet = 0;
@@ -493,6 +592,12 @@ void return_uncalled_bets(Game *game) {
     game->pot -= refund;
 }
 
+/*
+ * Pay each pot to the best hand among the players eligible for it.
+ * result.groups lists hands best-first, so for each pot we walk down the
+ * groups until we find one with an eligible player. Tied players split
+ * the pot; any odd chips left over go one each to the first winners.
+ */
 bool award_pots(Game *game, Pot pots[MAX_PLAYERS], int pot_count, ShowdownResult result) {
 
     for (int p = 0; p < pot_count; p++) {
@@ -522,6 +627,7 @@ bool award_pots(Game *game, Pot pots[MAX_PLAYERS], int pot_count, ShowdownResult
             return false;
         }
 
+        // Split evenly; % gives the odd chips that do not divide equally.
         int share = pots[p].amount / winner_count;
         int remainder = pots[p].amount % winner_count;
 
@@ -547,6 +653,8 @@ bool award_pots(Game *game, Pot pots[MAX_PLAYERS], int pot_count, ShowdownResult
     return true;
 }
 
+/* If everyone except one player has folded, that player wins the whole pot
+ * without showing their cards. Returns false if 2+ players are still in. */
 bool resolve_uncontested_hand(Game *game) {
     int remaining_players = 0;
     int winner_index = -1;
@@ -580,6 +688,10 @@ bool resolve_uncontested_hand(Game *game) {
     return true;
 }
 
+/*
+ * End of the hand with 2+ players left: refund any uncalled bet, build the
+ * main and side pots, rank the hands, and pay out.
+ */
 bool resolve_showdown(Game *game) {
     if (game->stage != SHOWDOWN || game->hand_complete) {
         return false;

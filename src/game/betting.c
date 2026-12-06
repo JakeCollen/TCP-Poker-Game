@@ -40,6 +40,8 @@ bool player_needs_to_act(const Game *game, int player_index) {
         return false;
     }
 
+    // They are done only if they have acted AND their bet matches the current
+    // bet. A raise after they acted means they owe another decision.
     return !(player->acted_this_round &&
              player->current_bet == game->current_bet);
 }
@@ -56,6 +58,7 @@ bool betting_over(Game *game) {
         return true;
     }
 
+    // Two or more players can still bet, so it is not over yet.
     if (count_can_act(game) >= 2) {
         return false;
     }
@@ -70,6 +73,8 @@ bool betting_over(Game *game) {
     }
 
     for (int i = 0; i < game->player_count; i++) {
+        // Mark everyone as done so betting_round_complete() agrees the street is
+        // over and advance_stage() will deal the next card.
         game->players[i].acted_this_round = true;
     }
 
@@ -95,15 +100,22 @@ bool advance_to_next_actor(Game *game) {
  * Perform one transition of the hand and report what the caller should do.
  * Call repeatedly until it returns something other than STEP_NEW_STREET.
  */
+/*
+ * This is the "state machine" for one hand. server.c calls it in a loop
+ * (server.c: progress) and reacts to each result: prompt a player, show a
+ * new card, or settle the hand.
+ */
 StepResult step_hand(Game *game) {
     if (game->hand_complete) {
         return STEP_HAND_COMPLETE;
     }
 
+    // The river betting is done: time to compare hands.
     if (game->stage == SHOWDOWN) {
         return STEP_SHOWDOWN;
     }
 
+    // Street finished: deal the next one (or move to showdown).
     if (betting_over(game)) {
         if (!advance_stage(game)) {
             return STEP_ERROR;
@@ -112,6 +124,7 @@ StepResult step_hand(Game *game) {
         return game->stage == SHOWDOWN ? STEP_SHOWDOWN : STEP_NEW_STREET;
     }
 
+    // Make sure current_player is someone who actually owes a decision.
     if (!player_needs_to_act(game, game->current_player)) {
         if (!advance_to_next_actor(game)) {
             return STEP_ERROR;
@@ -147,6 +160,7 @@ bool start_hand(Game *game) {
         }
     }
 
+    // Need at least two players with chips to play a hand.
     if (funded < 2) {
         return false;
     }
@@ -179,6 +193,7 @@ bool start_hand(Game *game) {
 
     set_first_to_act(game, true);
 
+    // False only if nobody can act at all (should not happen at the start).
     return game->current_player != -1;
 }
 
@@ -221,6 +236,8 @@ int prepare_next_hand(Game *game, int owner[MAX_PLAYERS]) {
         return 0;
     }
 
+    // Find who gets the dealer button next: the next seat clockwise that is
+    // still playing. Done before compacting, using the old seat numbers.
     int next_dealer_old = -1;
 
     for (int step = 1; step <= count; step++) {
@@ -232,6 +249,9 @@ int prepare_next_hand(Game *game, int owner[MAX_PLAYERS]) {
         }
     }
 
+    // Compact the array: copy each surviving player down to the next free
+    // slot ("write"), skipping busted or disconnected players. This keeps
+    // seats 0..player_count-1 filled with no gaps.
     int write = 0;
     int new_dealer = 0;
 

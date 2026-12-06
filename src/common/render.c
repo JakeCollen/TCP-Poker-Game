@@ -1,7 +1,16 @@
 /*
- * render.c -- protocol lines -> human readable text. See render.h.
+ * render.c -- game event lines -> human readable text. See render.h.
+ *
+ * The server builds short event lines such as
+ *     HOLE 7C 9D
+ *     TABLE PREFLOP 15 10 0 0 1 0 2
+ * and feeds each one to the receiving player's Renderer. The Renderer turns
+ * them into what the player sees in nc, e.g. "Your cards: 7c 9d" and the
+ * drawn table. Some lines only update the Renderer's memory (the table is
+ * collected line by line and drawn when ENDTABLE arrives).
  */
 
+// Ask for POSIX declarations while compiling with -std=c11.
 #define _POSIX_C_SOURCE 200809L
 
 #include <stdarg.h>
@@ -13,15 +22,22 @@
 
 /* ---- Output buffer helper --------------------------------------------- */
 
+/* A text buffer being filled in: where it is, how big, how much is used. */
 typedef struct {
     char *buf;
     size_t size;
     size_t len;
 } Out;
 
+/*
+ * put() works like printf, but appends to an Out buffer and never writes
+ * past its end. The __attribute__ lets gcc check the format string like it
+ * does for printf.
+ */
 static void put(Out *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
 static void put(Out *o, const char *fmt, ...) {
+    // Buffer already full: silently drop extra text instead of overflowing.
     if (o->len + 1 >= o->size) {
         return;
     }
@@ -34,6 +50,7 @@ static void put(Out *o, const char *fmt, ...) {
     if (n > 0) {
         o->len += (size_t)n;
 
+        // vsnprintf returns how much it WANTED to write; clamp if it was cut off.
         if (o->len >= o->size) {
             o->len = o->size - 1;
         }
@@ -42,6 +59,8 @@ static void put(Out *o, const char *fmt, ...) {
 
 /* ---- Cards ------------------------------------------------------------- */
 
+/* Print one card in a friendly form: "TD" becomes "10d", "AH" becomes
+ * "Ah". Anything that is not a valid card is printed unchanged. */
 static void put_card(Out *o, const char *code) {
     static const char letters[] = "hdcs";
     Card card;
@@ -62,6 +81,7 @@ static void put_cards(Out *o, char cards[][3], int count) {
     }
 }
 
+/* "PREFLOP" -> "Pre-flop", etc. */
 static const char *pretty_stage(const char *stage) {
     if (strcmp(stage, "PREFLOP") == 0) return "Pre-flop";
     if (strcmp(stage, "FLOP") == 0) return "Flop";
@@ -73,6 +93,19 @@ static const char *pretty_stage(const char *stage) {
 
 /* ---- Table ------------------------------------------------------------- */
 
+/*
+ * Draw the whole table from the TableView collected so far:
+ *
+ *   ========== Flop | Pot: 40 | Bet to match: 0 ==========
+ *   Board: 7c 9h Jd
+ *
+ *    > D/SB   Jake      980 chips   <- you
+ *      BB     Maddox    980 chips
+ *
+ *   Your cards: Qs Qc
+ *
+ * ">" marks whose turn it is; D/SB/BB are the dealer and blinds.
+ */
 static void put_table(Out *o, const Renderer *r) {
     const TableView *t = &r->table;
 
@@ -101,11 +134,14 @@ static void put_table(Out *o, const Renderer *r) {
         if (seat->bet > 0) put(o, "   bet %d", seat->bet);
         if (strcmp(seat->status, "FOLDED") == 0) put(o, "   (folded)");
         if (strcmp(seat->status, "ALLIN") == 0) put(o, "   (ALL-IN)");
+        // my_name was saved from NAMEOK, so each player sees their own marker.
         if (strcmp(seat->name, r->my_name) == 0) put(o, "   <- you");
 
         put(o, "\n");
     }
 
+    // Only this player's Renderer ever received their HOLE line, so their
+    // cards appear here and nobody else's do.
     if (r->have_hole) {
         put(o, "\nYour cards: ");
         put_cards(o, (char (*)[3])r->hole, HOLE_CARDS);
@@ -115,10 +151,12 @@ static void put_table(Out *o, const Renderer *r) {
 
 /* ---- Messages ---------------------------------------------------------- */
 
+/* Start a fresh Renderer for a newly connected player (all fields zero). */
 void renderer_init(Renderer *r) {
     memset(r, 0, sizeof(*r));
 }
 
+/* "ACTION Jake RAISE 40 ALLIN" -> "Jake raises to 40 (all-in!)." */
 static void put_action(Out *o, char *cursor) {
     char *name = next_token(&cursor);
     char *verb = next_token(&cursor);
@@ -146,6 +184,12 @@ static void put_action(Out *o, char *cursor) {
         put(o, "%s raises to %s%s.\n", name, amount ? amount : "", suffix);
 }
 
+/*
+ * Handle one event line for this player. The first word (the "tag") says
+ * what kind of event it is; the rest are its fields, read with
+ * next_token(). Whatever should be shown is written to `out`, which may
+ * be empty (for lines that only update the Renderer's state).
+ */
 void renderer_feed(Renderer *r, char *line, char *out, size_t size) {
     Out o = { out, size, 0 };
     char *cursor = line;
@@ -160,6 +204,7 @@ void renderer_feed(Renderer *r, char *line, char *out, size_t size) {
 
     TableView *t = &r->table;
 
+    // Our name was accepted: remember it so the table can mark "<- you".
     if (strcmp(tag, "NAMEOK") == 0) {
         char *name = next_token(&cursor);
         if (name) snprintf(r->my_name, sizeof(r->my_name), "%s", name);
@@ -174,6 +219,7 @@ void renderer_feed(Renderer *r, char *line, char *out, size_t size) {
         char *name = next_token(&cursor);
         put(&o, "[chat] %s: %s\n", name ? name : "?", skip_spaces(cursor));
     }
+    // A new hand: forget the previous hand's cards.
     else if (strcmp(tag, "HAND") == 0) {
         char *number = next_token(&cursor);
         char *dealer = next_token(&cursor);
@@ -181,6 +227,7 @@ void renderer_feed(Renderer *r, char *line, char *out, size_t size) {
         put(&o, "\n######## Hand #%s (dealer: %s) ########\n",
             number ? number : "?", dealer ? dealer : "?");
     }
+    // Our private cards: store them; they are shown with the table.
     else if (strcmp(tag, "HOLE") == 0) {
         char *first = next_token(&cursor);
         char *second = next_token(&cursor);
@@ -191,6 +238,8 @@ void renderer_feed(Renderer *r, char *line, char *out, size_t size) {
             r->have_hole = true;
         }
     }
+    // Start of a table snapshot. TABLE, then one SEAT line per player,
+    // then BOARD, then ENDTABLE. Fields are saved until ENDTABLE arrives.
     else if (strcmp(tag, "TABLE") == 0) {
         char *stage = next_token(&cursor);
         char *pot = next_token(&cursor);
@@ -214,6 +263,7 @@ void renderer_feed(Renderer *r, char *line, char *out, size_t size) {
         t->count = atoi(count);
         t->receiving = true;
     }
+    // One player's seat: name, chips, bet this street, status.
     else if (strcmp(tag, "SEAT") == 0 && t->receiving) {
         char *index = next_token(&cursor);
         char *name = next_token(&cursor);
@@ -235,6 +285,7 @@ void renderer_feed(Renderer *r, char *line, char *out, size_t size) {
             if (i + 1 > t->seats_read) t->seats_read = i + 1;
         }
     }
+    // Community cards ("-" means none yet).
     else if (strcmp(tag, "BOARD") == 0 && t->receiving) {
         char *card;
 
@@ -252,6 +303,8 @@ void renderer_feed(Renderer *r, char *line, char *out, size_t size) {
         t->receiving = false;
         put_table(&o, r);
     }
+    // Sent only to the player whose turn it is: show what they can do.
+    // Fields: amount to call, minimum and maximum raise-to, seconds left.
     else if (strcmp(tag, "YOURTURN") == 0) {
         char *call_text = next_token(&cursor);
         char *min_text = next_token(&cursor);
@@ -287,6 +340,7 @@ void renderer_feed(Renderer *r, char *line, char *out, size_t size) {
     else if (strcmp(tag, "ACTION") == 0) {
         put_action(&o, cursor);
     }
+    // Showdown: a player's cards and hand name, e.g. "Jake shows Qs Qc - ..."
     else if (strcmp(tag, "REVEAL") == 0) {
         char *name = next_token(&cursor);
         char *first = next_token(&cursor);
@@ -300,6 +354,7 @@ void renderer_feed(Renderer *r, char *line, char *out, size_t size) {
             put(&o, " - %s\n", skip_spaces(cursor));
         }
     }
+    // Pot awarded. With no hand description, everyone else folded.
     else if (strcmp(tag, "WIN") == 0) {
         char *name = next_token(&cursor);
         char *amount = next_token(&cursor);

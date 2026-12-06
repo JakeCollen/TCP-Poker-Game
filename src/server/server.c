@@ -7,7 +7,21 @@
 //
 // Poker rules live in src/game/, the wire format in src/common/protocol.c;
 // this file connects the two.
+//
+// HOW TO READ THIS FILE
+//   main()            (bottom)  creates the listening socket and runs the
+//                               select() loop: accept players, read what
+//                               they type, fire timers.
+//   handle_line()               turns what a player typed into a command.
+//   handle_command()            checks it is allowed, then acts on it.
+//   do_action() / progress()    apply a bet and move the hand forward.
+//   deliver() / broadcast()     send game events to one / all players; each
+//                               player's Renderer turns them into text.
+//
+// Players connect with nothing but `nc <server-ip> 8080` (or telnet).
 
+// Ask the system headers for POSIX (Unix) declarations such as signal(),
+// strtok() and getpid(), which -std=c11 would otherwise hide.
 #define _POSIX_C_SOURCE 200809L
 
 #include <stdio.h>
@@ -19,6 +33,8 @@
 #include <time.h>
 #include <unistd.h>
 #include <signal.h>
+// Networking headers: sockaddr_in and htons(), socket()/bind()/listen()/
+// accept()/recv(), and select() with its fd_set macros.
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <sys/select.h>
@@ -27,7 +43,9 @@
 #include "protocol.h"
 #include "render.h"
 
+// One connection slot per possible seat.
 #define MAX_CLIENTS MAX_PLAYERS
+// Size of the buffers used to build outgoing messages.
 #define OUT_BUFFER 4096
 
 #define STARTING_CHIPS 1000
@@ -36,9 +54,13 @@
 #define DEFAULT_TURN_TIMEOUT 60     // seconds; 0 disables the turn timer
 #define DEFAULT_HAND_DELAY 5        // seconds between hands
 
+// One connected player. socket_fd == -1 marks an empty slot.
 typedef struct {
     int socket_fd;
+    // Increasing number given at connect time; the earliest
+    // connected named player is the host.
     int player_id;
+    // Bytes received from this player, waiting to form full lines.
     LineBuffer inbuf;
     char name[MAX_NAME_LEN + 1];
     bool named;         // has chosen a name
@@ -47,28 +69,41 @@ typedef struct {
     Renderer renderer;  // turns game events into the text this player sees
 } Client;
 
+// Where the server is in the game. Timers and commands mean different
+// things in each phase.
 typedef enum {
     PHASE_LOBBY,            // waiting for the host to START
     PHASE_IN_HAND,          // a hand is being played
     PHASE_BETWEEN_HANDS     // short pause after a hand
 } Phase;
 
+// All server state is in these file-level ("static") variables. Because
+// there is only one thread, no locks are needed to share them.
 static Client clients[MAX_CLIENTS];
 
 static Game game;
+// Two different numbers identify a player: their slot in clients[]
+// (their connection) and their seat in game.players[] (their place at the
+// table). owner[seat] maps a seat back to its connection.
 static int owner[MAX_PLAYERS];          // game seat -> client slot (-1: none)
 static int chips_before[MAX_PLAYERS];   // for reporting winnings
 static Phase phase = PHASE_LOBBY;
 static int hand_number = 0;
 
+// The single timer: the time when the current turn (or the pause between
+// hands) runs out. select() is told to wake up no later than this.
 static time_t deadline = 0;             // 0 = no timer running
 static int turn_timeout = DEFAULT_TURN_TIMEOUT;
 static int hand_delay = DEFAULT_HAND_DELAY;
 
+// Declared early because functions above its definition call it.
 static void progress(void);
 
 /* ---- Sending ---------------------------------------------------------- */
 
+// sendf() and broadcastf() work like printf: they build a message with a
+// format string, then send it to one player or to everyone. The
+// __attribute__ lets gcc check the format arguments like it does for printf.
 static void deliver(int fd, const char *message);
 
 static void sendf(int fd, const char *fmt, ...)
@@ -87,9 +122,14 @@ static void sendf(int fd, const char *fmt, ...) {
     deliver(fd, message);
 }
 
-// Send a message to one client. Each protocol line is turned into readable
-// text by that player's renderer (CRLF line ends so telnet shows it properly).
+// Send a message to one client. Every message to a player goes through here.
+//
+// The server builds game events as short lines ("HOLE 7C 9D", "TABLE ...").
+// deliver() passes each line through THIS player's Renderer, which turns it
+// into readable text, then sends that text over the socket with
+// send_message() (protocol.c), which loops until every byte is sent.
 static void deliver(int fd, const char *message) {
+    // Find which player (client slot) this socket belongs to.
     int slot = -1;
 
     for (int i = 0; i < MAX_CLIENTS; i++) {
@@ -108,6 +148,8 @@ static void deliver(int fd, const char *message) {
     char reply[2 * OUT_BUFFER];
     size_t reply_len = 0;
 
+    // A message may hold several lines; strtok splits it on '\n' (it modifies
+    // the string, so work on a copy).
     snprintf(copy, sizeof(copy), "%s", message);
     reply[0] = '\0';
 
@@ -117,6 +159,7 @@ static void deliver(int fd, const char *message) {
 
         for (const char *p = text; *p != '\0' &&
                                    reply_len + 2 < sizeof(reply); p++) {
+            // Change "\n" to "\r\n": telnet needs both to start a new line properly.
             if (*p == '\n') reply[reply_len++] = '\r';
             reply[reply_len++] = *p;
         }
@@ -129,7 +172,8 @@ static void deliver(int fd, const char *message) {
     }
 }
 
-// Send a message to every connected client
+// Send a message to every connected client. Each one still goes through
+// deliver(), so each player's own Renderer draws it for them.
 static void broadcast(const char *message) {
     for (int i = 0; i < MAX_CLIENTS; i++) {
         if (clients[i].socket_fd != -1) {
@@ -151,6 +195,7 @@ static void broadcastf(const char *fmt, ...) {
 
 /* ---- Small helpers ---------------------------------------------------- */
 
+// Name to show for a player; "GuestN" if they have not picked one yet.
 static void client_label(int slot, char *out, size_t size) {
     if (clients[slot].named) {
         snprintf(out, size, "%s", clients[slot].name);
@@ -159,6 +204,7 @@ static void client_label(int slot, char *out, size_t size) {
     }
 }
 
+// Reverse of owner[]: which seat does this connection have? -1 if none.
 static int seat_of_client(int slot) {
     for (int i = 0; i < game.player_count; i++) {
         if (owner[i] == slot) {
@@ -183,6 +229,7 @@ static int host_slot(void) {
     return best;
 }
 
+// How many connected players have chosen a name.
 static int count_named(void) {
     int count = 0;
 
@@ -195,17 +242,22 @@ static int count_named(void) {
     return count;
 }
 
+// Remember everyone's chips before something happens, so afterwards we
+// can work out how much each player won.
 static void snapshot_chips(void) {
     for (int i = 0; i < game.player_count; i++) {
         chips_before[i] = game.players[i].chips;
     }
 }
 
+// Start the timer: deadline = now + seconds. 0 means "no timer".
 static void set_timer(int seconds) {
     deadline = seconds > 0 ? time(NULL) + seconds : 0;
 }
 
 // Strip control characters so one player cannot mess with another's terminal.
+// (e.g. ANSI escape codes in a chat message could clear or recolour other
+// players' screens, since nc prints whatever bytes it receives.)
 static void sanitize_text(char *text) {
     for (char *p = text; *p != '\0'; p++) {
         unsigned char c = (unsigned char)*p;
@@ -218,6 +270,12 @@ static void sanitize_text(char *text) {
 
 /* ---- Table snapshots -------------------------------------------------- */
 
+// Write the current table as game event lines:
+//   TABLE <stage> <pot> <bet> <dealer> <sb> <bb> <turn> <count>
+//   SEAT ... (one per player)
+//   BOARD <cards>
+//   ENDTABLE
+// show_turn = false hides the ">" turn marker (used when nobody can act).
 static void build_table(char *buffer, size_t size, bool show_turn) {
     size_t len = 0;
     int small_blind = -1;
@@ -227,9 +285,12 @@ static void build_table(char *buffer, size_t size, bool show_turn) {
         get_blind_positions(&game, &small_blind, &big_blind);
     }
 
+    // Seat whose turn it is, or -1 to show no ">" marker.
     int turn = (show_turn && phase == PHASE_IN_HAND && !game.hand_complete)
                    ? game.current_player : -1;
 
+    // Each snprintf appends at buffer + len; snprintf returns how many
+    // characters it wrote, which moves len forward.
     len += (size_t)snprintf(buffer + len, size - len,
                             "TABLE %s %d %d %d %d %d %d %d\n",
                             stage_name(game.stage), game.pot,
@@ -269,6 +330,7 @@ static void build_table(char *buffer, size_t size, bool show_turn) {
     }
 }
 
+// Send the table to everyone.
 static void broadcast_table(bool show_turn) {
     char buffer[OUT_BUFFER];
 
@@ -276,6 +338,8 @@ static void broadcast_table(bool show_turn) {
     broadcast(buffer);
 }
 
+// Send a player their two private cards. This uses sendf() to ONE socket,
+// never broadcast(), which is how hole cards stay secret.
 static void send_hole_cards(int seat) {
     int slot = owner[seat];
 
@@ -294,6 +358,7 @@ static void send_hole_cards(int seat) {
 
 /* ---- Game session ----------------------------------------------------- */
 
+// Back to the lobby: empty table, nobody seated, no timer.
 static void lobby_reset(void) {
     initialize_game(&game, STARTING_CHIPS, SMALL_BLIND, BIG_BLIND);
 
@@ -332,6 +397,7 @@ static void seat_waiting_players(void) {
     }
 }
 
+// The game is over (one player left, or too few to continue).
 static void end_game(void) {
     if (game.player_count == 1) {
         broadcastf("GAMEOVER %s\n", game.players[0].name);
@@ -342,9 +408,16 @@ static void end_game(void) {
     }
 
     lobby_reset();
-    broadcast("MSG Back in the lobby. The host can type /start to play again.\n");
+
+    if (host_slot() >= 0) {
+        broadcastf("MSG Back in the lobby. %s (the host) can type /start to play again.\n",
+                   clients[host_slot()].name);
+    }
 }
 
+// Deal a new hand: the engine shuffles, deals and posts blinds; we announce
+// the hand, send each player their private cards, then let progress()
+// prompt the first player.
 static void start_hand_now(void) {
     hand_number++;
 
@@ -363,6 +436,7 @@ static void start_hand_now(void) {
     broadcastf("HAND %d %s\n", hand_number,
                game.players[game.dealer_position].name);
 
+    // Each player is sent only their own two cards.
     for (int seat = 0; seat < game.player_count; seat++) {
         send_hole_cards(seat);
     }
@@ -370,6 +444,7 @@ static void start_hand_now(void) {
     progress();
 }
 
+// The host typed /start: seat everyone who has a name and deal hand 1.
 static void begin_game(void) {
     lobby_reset();
     seat_waiting_players();
@@ -381,6 +456,8 @@ static void begin_game(void) {
     start_hand_now();
 }
 
+// Called by the timer after the pause between hands: drop busted or
+// disconnected players, move the dealer button, seat new arrivals, deal.
 static void begin_next_hand(void) {
     prepare_next_hand(&game, owner);
     seat_waiting_players();
@@ -394,6 +471,9 @@ static void begin_next_hand(void) {
 }
 
 // Announce the result of a hand and start the pause before the next one.
+// showdown = true: 2+ players reached the end, so cards are shown and the
+// engine pays out (including side pots). showdown = false: everyone else
+// folded and the engine has already given the pot to the last player.
 static void finish_hand(bool showdown) {
     char description[MAX_PLAYERS][64];
 
@@ -421,6 +501,7 @@ static void finish_hand(bool showdown) {
             }
         }
 
+        // Show everyone's cards and hand name (players who folded stay hidden).
         for (int i = 0; i < game.player_count; i++) {
             Player *p = &game.players[i];
 
@@ -442,11 +523,13 @@ static void finish_hand(bool showdown) {
 
         snapshot_chips();
 
+        // The engine builds main/side pots, ranks the hands and pays out.
         if (!resolve_showdown(&game)) {
             broadcast("ERROR Internal error while resolving the showdown.\n");
         }
     }
 
+    // Winnings = chips now minus chips before the payout (snapshot_chips).
     for (int i = 0; i < game.player_count; i++) {
         int won = game.players[i].chips - chips_before[i];
 
@@ -476,8 +559,13 @@ static void finish_hand(bool showdown) {
 
     // No table is printed here: the result lines above are the end of the hand,
     // and the next hand's first table shows the new stacks.
+    // Pause for a few seconds so players can read the result; when the
+    // timer fires, on_timer() calls begin_next_hand(). The deadline is set
+    // directly (not with set_timer) so that a delay of 0 means "deal the
+    // next hand straight away" rather than "no timer", which would leave
+    // the game stuck between hands.
     phase = PHASE_BETWEEN_HANDS;
-    set_timer(hand_delay);
+    deadline = time(NULL) + hand_delay;
 }
 
 // Tell the player whose turn it is what they may do, and start their timer.
@@ -494,8 +582,13 @@ static void prompt_current(void) {
         return;
     }
 
+    // Everyone sees the updated table, with ">" on the player to act.
     broadcast_table(true);
 
+    // The options shown to the player:
+    //   to_call  chips needed to call (capped below at what they have)
+    //   max_to   the most they can bet: everything they have
+    //   min_to   the smallest legal raise-to (stays 0 if raising is not allowed)
     int to_call = game.current_bet - p->current_bet;
     int max_to = p->current_bet + p->chips;
     int min_to = 0;
@@ -513,15 +606,21 @@ static void prompt_current(void) {
         }
     }
 
+    // YOURTURN goes only to this player; everyone else just sees the table.
     sendf(clients[slot].socket_fd, "YOURTURN %d %d %d %d\n",
           to_call, min_to, max_to, turn_timeout);
 
+    // Start their turn clock. If it runs out, on_timer() acts for them.
     set_timer(turn_timeout);
 }
 
 // Run the hand forward until somebody must act or the hand is over.
+// Loops because one step may lead to another: e.g. when everyone is
+// all-in, the flop, turn and river are dealt one after another with no
+// betting in between.
 static void progress(void) {
     for (;;) {
+        // Ask the game engine (betting.c) what happens next, and react to it.
         switch (step_hand(&game)) {
             case STEP_NEW_STREET:
                 // If somebody is about to be prompted, that prompt carries the
@@ -554,6 +653,8 @@ static void progress(void) {
 /* ---- Player actions --------------------------------------------------- */
 
 // Why player_action() refused something (mirrors its checks, in order).
+// The engine only says yes/no, so this turns a "no" into a helpful message
+// such as "The minimum raise is to 20."
 static void explain_refusal(int seat, ActionType type, int amount,
                             char *out, size_t size) {
     const Player *p = &game.players[seat];
@@ -593,14 +694,20 @@ static void explain_refusal(int seat, ActionType type, int amount,
     }
 }
 
+// Try to apply a player's action. If the engine refuses it, tell that
+// player why. If it is accepted, tell everyone what they did, then move
+// the hand forward.
 static void do_action(int seat, ActionType type, int amount) {
     Player *p = &game.players[seat];
     int slot = owner[seat];
+    // Remember the state before the action, to describe it afterwards
+    // (was it a bet or a raise? how much did a call actually cost?).
     int previous_bet = game.current_bet;
     int chips_start = p->chips;
 
     snapshot_chips();
 
+    // player_action() (game.c) checks the poker rules and applies the action.
     if (!player_action(&game, seat, type, amount)) {
         char reason[160];
 
@@ -613,8 +720,11 @@ static void do_action(int seat, ActionType type, int amount) {
         return;
     }
 
+    // Accepted: stop this player's turn clock.
     deadline = 0;
 
+    // Tell everyone what happened, e.g. "ACTION Jake RAISE 40" (rendered as
+    // "Jake raises to 40."). " ALLIN" is added if it used their last chip.
     const char *all_in = (p->chips == 0 && type != ACTION_FOLD &&
                           type != ACTION_CHECK) ? " ALLIN" : "";
 
@@ -635,6 +745,7 @@ static void do_action(int seat, ActionType type, int amount) {
             break;
     }
 
+    // Move on: prompt the next player, deal the next card, or end the hand.
     progress();
 }
 
@@ -652,6 +763,9 @@ static void auto_act(void) {
     }
 }
 
+// Called from the select() loop when the deadline passes. During a hand it
+// means the current player ran out of time; between hands it means the
+// pause is over and the next hand should be dealt.
 static void on_timer(void) {
     deadline = 0;
 
@@ -665,7 +779,8 @@ static void on_timer(void) {
 
 /* ---- Clients ---------------------------------------------------------- */
 
-// Remove a disconnected client
+// Remove a disconnected client (they closed nc, lost their connection, or
+// typed /quit). Called from the select() loop when recv() returns 0.
 static void remove_client(int index) {
     char label[32];
     client_label(index, label, sizeof(label));
@@ -673,7 +788,9 @@ static void remove_client(int index) {
     printf("%s (player %d) disconnected.\n", label, clients[index].player_id);
 
     int seat = seat_of_client(index);
+    bool was_host = host_slot() == index;
 
+    // Close the TCP connection and free the slot for someone else.
     close(clients[index].socket_fd);
 
     clients[index].socket_fd = -1;
@@ -686,12 +803,20 @@ static void remove_client(int index) {
 
     broadcastf("MSG %s left the table.\n", label);
 
+    // If the host left the lobby, the next earliest player becomes host;
+    // tell them, otherwise everyone would wait for a /start that never comes.
+    if (was_host && phase == PHASE_LOBBY && host_slot() >= 0) {
+        sendf(clients[host_slot()].socket_fd,
+              "MSG You are now the host. Type /start when everyone has joined.\n");
+    }
+
     if (seat >= 0) {
         owner[seat] = -1;
 
         if (phase == PHASE_IN_HAND) {
             snapshot_chips();
 
+            // If they were in a hand, fold them so the game is not stuck waiting.
             if (force_fold(&game, seat)) {
                 progress();
             }
@@ -699,6 +824,8 @@ static void remove_client(int index) {
     }
 }
 
+// A new player typed their name. Check it is valid and not taken, then
+// let them join. Late arrivals during a game are dealt in next hand.
 static void handle_name(int slot, const char *name) {
     Client *c = &clients[slot];
 
@@ -725,6 +852,8 @@ static void handle_name(int slot, const char *name) {
     snprintf(c->name, sizeof(c->name), "%s", name);
     c->named = true;
 
+    // NAMEOK tells this player's Renderer their name, so it can mark
+    // "<- you" on the table. Everyone else is told someone joined.
     sendf(c->socket_fd, "NAMEOK %s\n", c->name);
     broadcastf("MSG %s joined the table.\n", c->name);
     printf("Player %d is now known as %s.\n", c->player_id, c->name);
@@ -739,6 +868,8 @@ static void handle_name(int slot, const char *name) {
                   clients[host_slot()].name);
         }
     } else {
+        // Joined mid-game: show them the table; seat_waiting_players() deals
+        // them in when the next hand starts.
         char buffer[OUT_BUFFER];
 
         sendf(c->socket_fd,
@@ -749,10 +880,14 @@ static void handle_name(int slot, const char *name) {
     }
 }
 
+// Act on one command from a player (already turned into protocol form by
+// handle_line(), e.g. "RAISE 40"). Checks happen in order: is it a real
+// command, is it allowed in this phase, is it this player's turn.
 static void handle_command(int slot, const char *line) {
     Client *c = &clients[slot];
     Command cmd;
 
+    // Turn the text into a Command struct (protocol.c).
     if (!parse_command(line, &cmd)) {
         sendf(c->socket_fd, "ERROR Unrecognized command.\n");
         return;
@@ -772,12 +907,14 @@ static void handle_command(int slot, const char *line) {
         text[sizeof(text) - 1] = '\0';
         sanitize_text(text);
 
+        // Print on the server console and send to every player.
         printf("%s: %s\n", label, text);
         broadcastf("CHAT %s %s\n", label, text);
         return;
     }
 
     switch (cmd.type) {
+        // Only the host can start, and only from the lobby with 2+ players.
         case CMD_START:
             if (phase != PHASE_LOBBY) {
                 sendf(c->socket_fd, "ERROR A game is already in progress.\n");
@@ -793,6 +930,7 @@ static void handle_command(int slot, const char *line) {
             }
             return;
 
+        // Redraw the table for this player only (handy after scrolling away).
         case CMD_TABLE: {
             if (phase == PHASE_LOBBY) {
                 sendf(c->socket_fd, "MSG No game is in progress yet.\n");
@@ -803,6 +941,7 @@ static void handle_command(int slot, const char *line) {
             build_table(buffer, sizeof(buffer), true);
             deliver(c->socket_fd, buffer);
 
+            // Re-send their own cards so the redrawn table shows them.
             int seat = seat_of_client(slot);
 
             if (seat >= 0 && phase == PHASE_IN_HAND) {
@@ -815,7 +954,8 @@ static void handle_command(int slot, const char *line) {
             break;
     }
 
-    // Everything left is a betting action.
+    // Everything left is a betting action. It is only allowed during a
+    // hand, from a player who is seated in it, and only on their turn.
     if (phase != PHASE_IN_HAND) {
         sendf(c->socket_fd, "ERROR There is no hand in progress.\n");
         return;
@@ -828,6 +968,7 @@ static void handle_command(int slot, const char *line) {
         return;
     }
 
+    // Betting out of turn is not allowed.
     if (seat != game.current_player) {
         sendf(c->socket_fd, "ERROR It is not your turn.\n");
         return;
@@ -852,6 +993,8 @@ static void handle_command(int slot, const char *line) {
             do_action(seat, ACTION_RAISE, cmd.amount);
             break;
 
+        // "allin" means: bet everything. If that is more than the current bet it
+        // is a raise; otherwise all their chips only cover a call.
         case CMD_ALLIN: {
             int total = p->current_bet + p->chips;
 
@@ -870,6 +1013,7 @@ static void handle_command(int slot, const char *line) {
 
 /* ---- What players type (nc / telnet) ----------------------------------- */
 
+// The list of commands, shown after a player picks their name.
 static void send_plain_help(int slot) {
     sendf(clients[slot].socket_fd,
           "MSG Commands: fold | check | call | raise <total> | allin | /table | /quit\n"
@@ -877,11 +1021,18 @@ static void send_plain_help(int slot) {
 }
 
 // Turn what a person typed into a command for handle_command().
+// Called once for every complete line a player sends (from the select()
+// loop in main). Examples of what a player can type:
+//   Jake          (first line only: their name)
+//   call          raise 60          allin          fold          check
+//   /start        /table            /help          /quit
+//   good hand!    (anything else is chat)
 static void handle_line(int slot, char *line) {
     Client *c = &clients[slot];
     char text[MAX_LINE];
     char protocol[MAX_LINE + 8];
 
+    // Trim spaces from both ends; ignore empty lines (just pressing Enter).
     snprintf(text, sizeof(text), "%s", skip_spaces(line));
 
     size_t length = strlen(text);
@@ -909,6 +1060,9 @@ static void handle_line(int slot, char *line) {
         return;
     }
 
+    // Commands like /start, /table, /quit, /help start with "/". Betting words
+    // (fold, check, call, raise 40, allin) are typed plainly. Anything else
+    // becomes chat.
     bool slash = text[0] == '/';
 
     // Split into words on a copy: `text` must stay whole for chat.
@@ -936,6 +1090,9 @@ static void handle_line(int slot, char *line) {
                       str_ieq(word, "call") || str_ieq(word, "allin");
     bool slash_verb = slash && (str_ieq(word, "start") || str_ieq(word, "table"));
 
+    // Each recognised word is rewritten in protocol form ("call" -> "call",
+    // "raise 60" -> "RAISE 60") and passed to handle_command(), so all the
+    // rule checks live in one place. Words are case-insensitive.
     if (str_ieq(word, "quit") && (slash || *rest == '\0')) {
         handle_command(slot, "QUIT");
         return;
@@ -952,6 +1109,8 @@ static void handle_line(int slot, char *line) {
 
         snprintf(protocol, sizeof(protocol), "RAISE %s", rest);
 
+        // Check the amount is a valid number first, so a typo gets a
+        // helpful usage message instead of a generic error.
         if (parse_command(protocol, &cmd)) {
             handle_command(slot, protocol);
         } else {
@@ -967,12 +1126,16 @@ static void handle_line(int slot, char *line) {
         return;
     }
 
+    // Not a command: send it to the table as chat.
     snprintf(protocol, sizeof(protocol), "CHAT %s", text);
     handle_command(slot, protocol);
 }
 
 /* ---- Startup ---------------------------------------------------------- */
 
+// Seed rand() (used to shuffle) so every run deals different cards. Mixes
+// the time, the process id and, if available, 4 random bytes from the
+// operating system (/dev/urandom).
 static void seed_random(void) {
     unsigned seed = (unsigned)time(NULL) ^ ((unsigned)getpid() << 16);
     FILE *f = fopen("/dev/urandom", "rb");
@@ -990,11 +1153,16 @@ static void seed_random(void) {
     srand(seed);
 }
 
+// main: set up the listening TCP socket, then loop forever handling
+// network events with select().
 int main(int argc, char *argv[]) {
 
+    // Writing to a socket whose player has disconnected normally raises the
+    // SIGPIPE signal, which would kill the whole server. Ignoring it makes
+    // send() return an error instead, which send_all() handles.
     signal(SIGPIPE, SIG_IGN);   // a dropped connection must not kill the program
 
-    int server_fd;
+    int server_fd;              // the listening socket: only accepts connections
     int next_player_id = 1;
     int port = DEFAULT_PORT;
 
@@ -1014,7 +1182,7 @@ int main(int argc, char *argv[]) {
 
     seed_random();
 
-    // Initialize client list
+    // Initialize client list: every slot starts empty (socket_fd == -1).
     for (int i = 0; i < MAX_CLIENTS; i++) {
         clients[i].socket_fd = -1;
         clients[i].player_id = -1;
@@ -1028,6 +1196,9 @@ int main(int argc, char *argv[]) {
     lobby_reset();
 
     // STEP 1: Create TCP socket
+    // AF_INET = IPv4, SOCK_STREAM = TCP (reliable, in-order byte stream).
+    // TCP is used instead of UDP because a lost or reordered bet would
+    // break the game.
     server_fd = socket(AF_INET, SOCK_STREAM, 0);
 
     if (server_fd < 0) {
@@ -1035,6 +1206,9 @@ int main(int argc, char *argv[]) {
         exit(EXIT_FAILURE);
     }
 
+    // SO_REUSEADDR lets us restart the server right away. Without it, bind()
+    // fails with "Address already in use" for a while after the previous
+    // run, because old connections linger in TCP's TIME_WAIT state.
     int opt = 1;
     setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR,
                &opt, sizeof(opt));
@@ -1042,11 +1216,16 @@ int main(int argc, char *argv[]) {
     // STEP 2: Configure server address
     memset(&server_addr, 0, sizeof(server_addr));
 
+    // INADDR_ANY (0.0.0.0) = accept connections on every network interface
+    // (Wi-Fi, WSL's virtual adapter, localhost...). Binding to 127.0.0.1
+    // instead would only allow connections from this same machine.
+    // htons() converts the port to network byte order (big-endian), the
+    // byte order used in TCP/IP headers.
     server_addr.sin_family = AF_INET;
     server_addr.sin_addr.s_addr = INADDR_ANY;
     server_addr.sin_port = htons((unsigned short)port);
 
-    // STEP 3: Bind socket
+    // STEP 3: Bind socket: attach it to our IP address and port number.
     if (bind(server_fd, (struct sockaddr *)&server_addr,
              sizeof(server_addr)) < 0) {
         perror("bind");
@@ -1054,7 +1233,9 @@ int main(int argc, char *argv[]) {
         exit(EXIT_FAILURE);
     }
 
-    // STEP 4: Listen
+    // STEP 4: Listen: mark it as a server socket that waits for incoming
+    // connections. The kernel completes TCP's three-way handshake for us and
+    // queues new connections (up to MAX_CLIENTS waiting) until we accept().
     if (listen(server_fd, MAX_CLIENTS) < 0) {
         perror("listen");
         close(server_fd);
@@ -1064,11 +1245,21 @@ int main(int argc, char *argv[]) {
     printf("Poker server listening on port %d... (build %s %s)\n", port, __DATE__, __TIME__);
 
     // STEP 5: Monitor all sockets
+    //
+    // The main loop. Calls like accept() and recv() normally BLOCK (wait)
+    // until something happens; waiting on one player would freeze everyone
+    // else. select() solves this: we give it the list of sockets we care
+    // about and it sleeps until at least one of them has something to read
+    // (a new connection, data from a player, or a disconnect). Then we only
+    // touch the sockets that are ready, so nothing ever blocks.
     while (1) {
 
+        // Build the set of sockets to watch. select() overwrites this set
+        // (leaving only the ready sockets), so it is rebuilt every time.
         fd_set read_fds;
         FD_ZERO(&read_fds);
 
+        // The listening socket becomes "readable" when someone connects.
         FD_SET(server_fd, &read_fds);
         int max_fd = server_fd;
 
@@ -1085,7 +1276,10 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        // Wait for activity, but wake up for the turn / next-hand timer
+        // Wait for activity, but wake up for the turn / next-hand timer.
+        // The timeout is how long until the deadline; NULL means "no timer:
+        // wait as long as it takes". This is how the 60-second turn clock
+        // works without a separate timer thread.
         struct timeval timeout;
         struct timeval *timeout_ptr = NULL;
 
@@ -1097,15 +1291,20 @@ int main(int argc, char *argv[]) {
             timeout_ptr = &timeout;
         }
 
+        // select() sleeps here. It returns the number of ready sockets
+        // (0 if the timeout ran out first). The first argument must be the
+        // highest socket number + 1.
         int activity = select(max_fd + 1, &read_fds,
                               NULL, NULL, timeout_ptr);
 
+        // EINTR just means a signal interrupted the wait; try again.
         if (activity < 0) {
             if (errno != EINTR)
                 perror("select");
             continue;
         }
 
+        // Timer expired: act for an idle player, or deal the next hand.
         if (deadline != 0 && time(NULL) >= deadline) {
             on_timer();
         }
@@ -1113,6 +1312,9 @@ int main(int argc, char *argv[]) {
         // STEP 6: Check for new connections
         if (activity > 0 && FD_ISSET(server_fd, &read_fds)) {
 
+            // accept() takes the next completed connection from the queue
+            // and returns a NEW socket just for talking to that player.
+            // The listening socket keeps waiting for more players.
             int new_fd = accept(server_fd, NULL, NULL);
 
             if (new_fd >= 0) {
@@ -1126,9 +1328,11 @@ int main(int argc, char *argv[]) {
                     }
                 }
 
+                // No free slot (table full), or the socket number is too big
+                // for select()'s fd_set: turn the connection away politely.
                 if (slot == -1 || new_fd >= FD_SETSIZE) {
                     send_message(new_fd,
-                                 "ERROR Server is full.\n");
+                                 "# Sorry, the table is full. Try again later.\r\n");
                     close(new_fd);
                 }
                 else {
@@ -1141,6 +1345,8 @@ int main(int argc, char *argv[]) {
                     linebuf_init(&clients[slot].inbuf);
                     renderer_init(&clients[slot].renderer);
 
+                    // Sent directly (not through deliver()) because it is
+                    // already plain text, not a game event.
                     send_message(new_fd,
                                  "# Welcome to the poker server!\r\n"
                                  "# Type your name and press Enter to join.\r\n");
@@ -1152,6 +1358,8 @@ int main(int argc, char *argv[]) {
         }
 
         // STEP 7: Check messages from existing clients
+        // Only sockets select() marked as ready are read, so recv() returns
+        // immediately instead of blocking.
         for (int i = 0; i < MAX_CLIENTS; i++) {
 
             int fd = clients[i].socket_fd;
@@ -1165,13 +1373,17 @@ int main(int argc, char *argv[]) {
             int bytes = recv(fd, incoming,
                              sizeof(incoming), 0);
 
-            // Client disconnected or error
+            // recv() returning 0 means the player closed the connection
+            // (TCP FIN); a negative value is an error. Either way, they are
+            // gone: remove_client() folds their hand and frees the slot.
             if (bytes <= 0) {
                 remove_client(i);
                 continue;
             }
 
             // Telnet clients send option negotiation (0xFF + 2 bytes): drop it.
+            // These are control bytes telnet uses to agree on settings with
+            // the server; they are not text the player typed.
             int kept = 0;
 
             for (int b = 0; b < bytes; b++) {
@@ -1188,6 +1400,9 @@ int main(int argc, char *argv[]) {
 
             bytes = kept;
 
+            // TCP is a byte stream: these bytes may be half a line, or
+            // several lines at once. Add them to this player's LineBuffer,
+            // then take off however many complete lines it now holds.
             if (!linebuf_append(&clients[i].inbuf, incoming, bytes)) {
                 // Message too long
                 remove_client(i);
@@ -1198,6 +1413,7 @@ int main(int argc, char *argv[]) {
             char line[MAX_LINE];
             int result;
 
+            // (stop early if handling a line removed this player, e.g. /quit)
             while (clients[i].socket_fd != -1 &&
                    (result = linebuf_pop(&clients[i].inbuf,
                                          line, sizeof(line))) != 0) {
@@ -1213,6 +1429,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    // Never reached: the server runs until it is stopped with Ctrl+C.
     close(server_fd);
     return 0;
 }

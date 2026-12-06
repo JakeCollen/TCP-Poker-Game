@@ -14,6 +14,7 @@
 #include "poker.h"
 #include "protocol.h"
 
+/* One row of the table, as the player last saw it. */
 typedef struct {
     char name[MAX_NAME_LEN + 1];
     int chips;
@@ -21,6 +22,7 @@ typedef struct {
     char status[8];
 } SeatView;
 
+/* The latest table snapshot, rebuilt from the TABLE / SEAT / BOARD lines. */
 typedef struct {
     char stage[16];
     int pot;
@@ -28,7 +30,7 @@ typedef struct {
     int dealer;
     int small_blind;
     int big_blind;
-    int turn;
+    int turn;               /* seat whose turn it is (-1: nobody) */
     int count;
     SeatView seats[MAX_PLAYERS];
     int seats_read;
@@ -37,17 +39,20 @@ typedef struct {
     bool receiving;         /* between TABLE and ENDTABLE */
 } TableView;
 
+/* Everything one player's screen needs to remember between lines.
+ * The server keeps one Renderer per connected player (server.c: Client). */
 typedef struct {
-    char my_name[MAX_NAME_LEN + 1];
-    char hole[HOLE_CARDS][3];
+    char my_name[MAX_NAME_LEN + 1];     /* to mark "<- you" on the table */
+    char hole[HOLE_CARDS][3];           /* this player's private cards */
     bool have_hole;
     TableView table;
 } Renderer;
 
+/* Clear a Renderer for a newly connected player. */
 void renderer_init(Renderer *r);
 
 /*
- * Feed one protocol line (it is modified). The text to show, possibly empty
+ * Feed one game event line (it is modified). The text to show, possibly empty
  * or several lines, is written to `out` (always '\0'-terminated).
  */
 void renderer_feed(Renderer *r, char *line, char *out, size_t size);

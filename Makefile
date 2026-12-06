@@ -12,7 +12,11 @@ build/server: src/server/server.c $(COMMON) $(HEADERS)
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ src/server/server.c $(COMMON)
 
+# Build the server and run every test (see tests/run_tests.sh).
+test: build/server
+	bash tests/run_tests.sh
+
 clean:
 	rm -rf build
 
-.PHONY: all clean
+.PHONY: all clean test

@@ -39,6 +39,12 @@
  *
  * Cards are two characters, rank then suit: 2-9 T J Q K A, and H D C S
  * (for example "AH" or "TD").
+ *
+ * Why use text lines internally? Each event is one simple, easy-to-debug
+ * line, in the same spirit as HTTP or SMTP. The server builds these lines
+ * and then each player's Renderer (render.c) turns them into a readable
+ * table before they are sent, so private lines like HOLE are only ever
+ * rendered for the one player they are sent to.
  */
 
 #ifndef PROTOCOL_H
@@ -48,11 +54,11 @@
 #include <stdbool.h>
 #include "poker.h"
 
-#define DEFAULT_PORT 8080
-#define MAX_LINE 1024
-#define LINEBUF_SIZE (MAX_LINE * 2)
+#define DEFAULT_PORT 8080           /* TCP port unless one is given on the command line */
+#define MAX_LINE 1024               /* longest line a player may send */
+#define LINEBUF_SIZE (MAX_LINE * 2) /* room for a full line + start of the next */
 #define MAX_NAME_LEN 15
-#define MAX_CHAT_LEN 200
+#define MAX_CHAT_LEN 200            /* longer chat messages are cut off */
 
 /* ---- Sending ---------------------------------------------------------- */
 
@@ -63,8 +69,8 @@ void send_message(int fd, const char *message);
 /* ---- Receiving: reassemble lines from a TCP byte stream --------------- */
 
 typedef struct {
-    char data[LINEBUF_SIZE];
-    int len;
+    char data[LINEBUF_SIZE];    /* bytes received, not yet split into lines */
+    int len;                    /* how many bytes of data[] are in use */
 } LineBuffer;
 
 void linebuf_init(LineBuffer *lb);
@@ -81,6 +87,7 @@ int linebuf_pop(LineBuffer *lb, char *line, size_t size);
 
 /* ---- Parsing ---------------------------------------------------------- */
 
+/* The kinds of command a player can give (see the list at the top). */
 typedef enum {
     CMD_INVALID,
     CMD_START,
@@ -94,6 +101,7 @@ typedef enum {
     CMD_QUIT
 } CommandType;
 
+/* A parsed command. Only the field for that command type is used. */
 typedef struct {
     CommandType type;
     int amount;              /* CMD_RAISE */
