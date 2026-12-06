@@ -36,22 +36,15 @@
 #define DEFAULT_TURN_TIMEOUT 60     // seconds; 0 disables the turn timer
 #define DEFAULT_HAND_DELAY 5        // seconds between hands
 
-// MODE_UNKNOWN: nothing received yet. A client whose first line is "NAME <x>"
-// is one of our programs (MODE_PROTOCOL). Anything else is a person typing in
-// a plain terminal (nc, telnet): MODE_PLAIN, and the server writes readable
-// text for them instead of protocol lines.
-enum { MODE_UNKNOWN, MODE_PROTOCOL, MODE_PLAIN };
-
 typedef struct {
     int socket_fd;
     int player_id;
     LineBuffer inbuf;
     char name[MAX_NAME_LEN + 1];
-    bool named;         // has sent NAME
+    bool named;         // has chosen a name
     bool seated;        // currently has a seat in the game
     bool eliminated;    // busted out of the current game
-    int mode;           // MODE_* : how this client talks to us
-    Renderer renderer;  // turns protocol into text for MODE_PLAIN clients
+    Renderer renderer;  // turns game events into the text this player sees
 } Client;
 
 typedef enum {
@@ -94,8 +87,8 @@ static void sendf(int fd, const char *fmt, ...) {
     deliver(fd, message);
 }
 
-// Send a message to one client. Plain-terminal players get each protocol line
-// turned into readable text (CRLF line ends so telnet shows it properly).
+// Send a message to one client. Each protocol line is turned into readable
+// text by that player's renderer (CRLF line ends so telnet shows it properly).
 static void deliver(int fd, const char *message) {
     int slot = -1;
 
@@ -106,8 +99,7 @@ static void deliver(int fd, const char *message) {
         }
     }
 
-    if (slot < 0 || clients[slot].mode != MODE_PLAIN) {
-        send_message(fd, message);
+    if (slot < 0) {
         return;
     }
 
@@ -689,7 +681,6 @@ static void remove_client(int index) {
     clients[index].named = false;
     clients[index].seated = false;
     clients[index].eliminated = false;
-    clients[index].mode = MODE_UNKNOWN;
     clients[index].name[0] = '\0';
     linebuf_init(&clients[index].inbuf);
 
@@ -772,11 +763,6 @@ static void handle_command(int slot, const char *line) {
         return;
     }
 
-    if (cmd.type == CMD_NAME) {
-        handle_name(slot, cmd.text);
-        return;
-    }
-
     if (cmd.type == CMD_CHAT) {
         char label[32];
         char text[MAX_CHAT_LEN + 1];
@@ -788,11 +774,6 @@ static void handle_command(int slot, const char *line) {
 
         printf("%s: %s\n", label, text);
         broadcastf("CHAT %s %s\n", label, text);
-        return;
-    }
-
-    if (!c->named) {
-        sendf(c->socket_fd, "ERROR Join the table first with NAME <name>.\n");
         return;
     }
 
@@ -887,7 +868,7 @@ static void handle_command(int slot, const char *line) {
     }
 }
 
-/* ---- Plain-terminal players (nc / telnet) ------------------------------ */
+/* ---- What players type (nc / telnet) ----------------------------------- */
 
 static void send_plain_help(int slot) {
     sendf(clients[slot].socket_fd,
@@ -895,9 +876,8 @@ static void send_plain_help(int slot) {
           "MSG The host types /start to begin. Anything else you type is chat.\n");
 }
 
-// Same words the real clients accept, but typed by a person: map them onto
-// protocol commands and reuse handle_command() for everything else.
-static void handle_plain_line(int slot, char *line) {
+// Turn what a person typed into a command for handle_command().
+static void handle_line(int slot, char *line) {
     Client *c = &clients[slot];
     char text[MAX_LINE];
     char protocol[MAX_LINE + 8];
@@ -991,29 +971,6 @@ static void handle_plain_line(int slot, char *line) {
     handle_command(slot, protocol);
 }
 
-// First line decides how this connection talks to us.
-static void handle_line(int slot, char *line) {
-    Client *c = &clients[slot];
-
-    if (c->mode == MODE_UNKNOWN) {
-        Command cmd;
-
-        if (parse_command(line, &cmd) && cmd.type == CMD_NAME) {
-            c->mode = MODE_PROTOCOL;
-            sendf(c->socket_fd, "WELCOME %d\n", c->player_id);
-        } else {
-            c->mode = MODE_PLAIN;
-            renderer_init(&c->renderer, false, false);
-        }
-    }
-
-    if (c->mode == MODE_PLAIN) {
-        handle_plain_line(slot, line);
-    } else {
-        handle_command(slot, line);
-    }
-}
-
 /* ---- Startup ---------------------------------------------------------- */
 
 static void seed_random(void) {
@@ -1064,7 +1021,6 @@ int main(int argc, char *argv[]) {
         clients[i].named = false;
         clients[i].seated = false;
         clients[i].eliminated = false;
-        clients[i].mode = MODE_UNKNOWN;
         clients[i].name[0] = '\0';
         linebuf_init(&clients[i].inbuf);
     }
@@ -1183,11 +1139,8 @@ int main(int argc, char *argv[]) {
                     clients[slot].eliminated = false;
                     clients[slot].name[0] = '\0';
                     linebuf_init(&clients[slot].inbuf);
+                    renderer_init(&clients[slot].renderer);
 
-                    clients[slot].mode = MODE_UNKNOWN;
-
-                    // WELCOME is sent once we know this is one of our own
-                    // clients. People using nc/telnet see this banner.
                     send_message(new_fd,
                                  "# Welcome to the poker server!\r\n"
                                  "# Type your name and press Enter to join.\r\n");

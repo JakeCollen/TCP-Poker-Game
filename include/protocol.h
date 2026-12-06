@@ -1,14 +1,14 @@
 /*
  * protocol.h
  *
- * Everything the client and server must agree on: the wire format, the
- * command parser, and small helpers for sending and receiving lines.
+ * The server's internal message format, the command parser, and helpers for
+ * sending and receiving lines over TCP.
  *
- * The protocol is plain text, one message per line ('\n' terminated), so it
- * can be tested by hand with `nc localhost 8080`.
+ * Players connect with a plain terminal (`nc <host> 8080`). What they type is
+ * turned into the commands below; the game events the server produces are
+ * passed through render.c, which turns them into the text the player sees.
  *
- * CLIENT -> SERVER
- *   NAME <name>        join the table (1-15 chars: letters, digits, _ -)
+ * COMMANDS (from what the player types)
  *   START              host only: start the game (needs 2+ named players)
  *   FOLD
  *   CHECK
@@ -19,8 +19,7 @@
  *   TABLE              resend the table snapshot
  *   QUIT
  *
- * SERVER -> CLIENT
- *   WELCOME <id>
+ * GAME EVENTS (rendered to text before sending)
  *   NAMEOK <name>
  *   MSG <text>                          notice for everybody
  *   ERROR <text>                        private error
@@ -84,7 +83,6 @@ int linebuf_pop(LineBuffer *lb, char *line, size_t size);
 
 typedef enum {
     CMD_INVALID,
-    CMD_NAME,
     CMD_START,
     CMD_FOLD,
     CMD_CHECK,
@@ -99,10 +97,10 @@ typedef enum {
 typedef struct {
     CommandType type;
     int amount;              /* CMD_RAISE */
-    char text[MAX_LINE];     /* CMD_NAME (the name) and CMD_CHAT (the text) */
+    char text[MAX_LINE];     /* CMD_CHAT (the text) */
 } Command;
 
-/* Parse one client line. Verbs are case-insensitive. */
+/* Parse one command line. Verbs are case-insensitive. */
 bool parse_command(const char *line, Command *cmd);
 bool valid_player_name(const char *name);
 

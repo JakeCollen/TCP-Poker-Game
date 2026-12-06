@@ -42,9 +42,7 @@ static void put(Out *o, const char *fmt, ...) {
 
 /* ---- Cards ------------------------------------------------------------- */
 
-static void put_card(Out *o, const Renderer *r, const char *code) {
-    static const char *symbols[] = { "\xE2\x99\xA5", "\xE2\x99\xA6",
-                                     "\xE2\x99\xA3", "\xE2\x99\xA0" };
+static void put_card(Out *o, const char *code) {
     static const char letters[] = "hdcs";
     Card card;
 
@@ -53,23 +51,14 @@ static void put_card(Out *o, const Renderer *r, const char *code) {
         return;
     }
 
-    bool red = card.suit == HEARTS || card.suit == DIAMONDS;
-    const char *rank = code[0] == 'T' ? "10" : NULL;
-
-    if (r->color && red) put(o, "\033[31m");
-
-    if (rank) put(o, "10"); else put(o, "%c", code[0]);
-
-    if (r->unicode) put(o, "%s", symbols[card.suit]);
-    else            put(o, "%c", letters[card.suit]);
-
-    if (r->color && red) put(o, "\033[0m");
+    if (code[0] == 'T') put(o, "10"); else put(o, "%c", code[0]);
+    put(o, "%c", letters[card.suit]);
 }
 
-static void put_cards(Out *o, const Renderer *r, char cards[][3], int count) {
+static void put_cards(Out *o, char cards[][3], int count) {
     for (int i = 0; i < count; i++) {
         if (i > 0) put(o, " ");
-        put_card(o, r, cards[i]);
+        put_card(o, cards[i]);
     }
 }
 
@@ -94,7 +83,7 @@ static void put_table(Out *o, const Renderer *r) {
     if (t->board_count == 0) {
         put(o, "(no cards yet)");
     } else {
-        put_cards(o, r, (char (*)[3])t->board, t->board_count);
+        put_cards(o, (char (*)[3])t->board, t->board_count);
     }
     put(o, "\n\n");
 
@@ -119,28 +108,15 @@ static void put_table(Out *o, const Renderer *r) {
 
     if (r->have_hole) {
         put(o, "\nYour cards: ");
-        put_cards(o, r, (char (*)[3])r->hole, HOLE_CARDS);
+        put_cards(o, (char (*)[3])r->hole, HOLE_CARDS);
         put(o, "\n");
     }
 }
 
-const char *render_help_text(void) {
-    return "\nCommands:\n"
-           "  fold | check | call | raise <total> | bet <total> | allin\n"
-           "      (raise/bet amounts are the TOTAL you want to have bet this round)\n"
-           "  /start   host only: start the game\n"
-           "  /table   redraw the table\n"
-           "  /help    show this help\n"
-           "  /quit    disconnect\n"
-           "  anything else is sent as chat to the table\n\n";
-}
-
 /* ---- Messages ---------------------------------------------------------- */
 
-void renderer_init(Renderer *r, bool unicode, bool color) {
+void renderer_init(Renderer *r) {
     memset(r, 0, sizeof(*r));
-    r->unicode = unicode;
-    r->color = color;
 }
 
 static void put_action(Out *o, char *cursor) {
@@ -184,11 +160,7 @@ void renderer_feed(Renderer *r, char *line, char *out, size_t size) {
 
     TableView *t = &r->table;
 
-    if (strcmp(tag, "WELCOME") == 0) {
-        char *id = next_token(&cursor);
-        put(&o, "Connected as player #%s.\n", id ? id : "?");
-    }
-    else if (strcmp(tag, "NAMEOK") == 0) {
+    if (strcmp(tag, "NAMEOK") == 0) {
         char *name = next_token(&cursor);
         if (name) snprintf(r->my_name, sizeof(r->my_name), "%s", name);
     }
@@ -322,9 +294,9 @@ void renderer_feed(Renderer *r, char *line, char *out, size_t size) {
 
         if (name && first && second) {
             put(&o, "%s shows ", name);
-            put_card(&o, r, first);
+            put_card(&o, first);
             put(&o, " ");
-            put_card(&o, r, second);
+            put_card(&o, second);
             put(&o, " - %s\n", skip_spaces(cursor));
         }
     }

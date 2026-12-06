@@ -1,5 +1,5 @@
 /*
- * protocol.c -- code shared by the poker client and server.
+ * protocol.c -- message format, line buffering and parsing for the server.
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -190,18 +190,6 @@ bool parse_command(const char *line, Command *cmd) {
 
     if (verb == NULL) {
         return false;
-    }
-
-    if (str_ieq(verb, "NAME")) {
-        char *name = next_token(&cursor);
-
-        if (name == NULL || next_token(&cursor) != NULL) {
-            return false;
-        }
-
-        cmd->type = CMD_NAME;
-        strncpy(cmd->text, name, sizeof(cmd->text) - 1);
-        return true;
     }
 
     if (str_ieq(verb, "CHAT")) {
