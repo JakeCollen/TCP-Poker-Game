@@ -1,5 +1,3 @@
-/* Establish shared enums & structs for game */
-
 #ifndef POKER_H
 #define POKER_H
 
@@ -147,13 +145,11 @@ bool award_pots(Game *game, Pot pots[MAX_PLAYERS], int pot_count, ShowdownResult
 bool resolve_uncontested_hand(Game *game);
 bool resolve_showdown(Game *game);
 
-/* ---- Hand flow helpers (betting.c) ---- */
-
 typedef enum {
-    STEP_ACTION_NEEDED,   /* game->current_player must act */
-    STEP_NEW_STREET,      /* betting finished, next street dealt; step again */
-    STEP_SHOWDOWN,        /* betting finished on the river; call resolve_showdown */
-    STEP_HAND_COMPLETE,   /* everyone else folded; pot already awarded */
+    STEP_ACTION_NEEDED,
+    STEP_NEW_STREET,
+    STEP_SHOWDOWN,
+    STEP_HAND_COMPLETE,
     STEP_ERROR
 } StepResult;
 
