@@ -13,6 +13,11 @@
 
 #include "protocol.h"
 
+/* macOS has no MSG_NOSIGNAL; main() ignores SIGPIPE there instead. */
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
 /* ---- Sending ---------------------------------------------------------- */
 
 // Send all bytes, including when send() sends only part

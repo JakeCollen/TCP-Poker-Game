@@ -116,11 +116,13 @@ def scenario_normal_play():
     a, b, c = Bot("Alice"), Bot("Bob", "raiser"), Bot("Cara")
     bots = [a, b, c]
     pump_all(bots, 0.3)
-    check("each client receives WELCOME", all(x.saw("WELCOME") for x in bots))
+    check("a new connection gets a friendly banner",
+          all(x.saw("# Welcome") for x in bots))
 
     a.send("NAME Alice"); b.send("NAME Bob"); c.send("NAME Cara")
     pump_all(bots, 0.3)
-    check("each client receives NAMEOK", all(x.saw("NAMEOK") for x in bots))
+    check("each client receives WELCOME and NAMEOK",
+          all(x.saw("WELCOME") and x.saw("NAMEOK") for x in bots))
 
     c2 = Bot("Dup"); c2.send("NAME alice"); pump_all(bots + [c2], 0.3)
     check("duplicate name rejected (case-insensitive)",
@@ -221,6 +223,7 @@ def scenario_garbage():
     print("\n--- Scenario 4: robustness ---")
     x = Bot("Robo", "idle")
     pump_all([x], 0.2)
+    x.send("NAME Robo"); pump_all([x], 0.2)
     x.send("DANCE"); x.send(""); x.send("RAISE abc")
     pump_all([x], 0.3)
     check("unknown commands get ERROR, not a crash", len(x.saw("ERROR")) >= 2)
@@ -229,8 +232,87 @@ def scenario_garbage():
     check("over-long line disconnects the client", not x.alive)
     y = Bot("Still", "idle")
     pump_all([y], 0.3)
-    check("server still accepts connections afterwards", bool(y.saw("WELCOME")))
+    check("server still accepts connections afterwards", bool(y.saw("# Welcome")))
     y.close()
+
+
+class NcPlayer:
+    """A person using plain `nc` -- no client program at all."""
+    def __init__(self):
+        import threading
+        self.p = subprocess.Popen(["nc", "127.0.0.1", str(PORT)], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        self.lines = []
+        threading.Thread(target=lambda: [self.lines.append(l.rstrip("\r\n")) for l in self.p.stdout],
+                         daemon=True).start()
+    def type(self, text):
+        self.p.stdin.write(text + "\n"); self.p.stdin.flush()
+    def text(self):
+        return "\n".join(self.lines)
+    def wait(self, needle, timeout=5):
+        end = time.time() + timeout
+        while time.time() < end:
+            if needle in self.text():
+                return True
+            time.sleep(0.05)
+        return needle in self.text()
+    def close(self):
+        try: self.p.stdin.close(); self.p.terminate()
+        except Exception: pass
+
+
+def scenario_plain_nc():
+    import shutil
+    print("\n--- Scenario 5: players who only type `nc <ip> <port>` ---")
+    if not shutil.which("nc"):
+        print("SKIPPED: nc is not installed here"); return
+    zed = NcPlayer()
+    check("nc player sees a welcome banner", zed.wait("Type your name"))
+    zed.type("Zed")
+    check("typing just a name joins the table", zed.wait("Zed joined the table"))
+    check("nc player is told the commands", zed.wait("Commands: fold | check | call"))
+    check("first nc player is the host", zed.wait("You are the host"))
+    amy = NcPlayer(); amy.wait("Type your name")
+    amy.type("bad name"); check("a name with a space is refused politely", amy.wait("no spaces"))
+    amy.type("Amy")
+    check("second nc player joins", amy.wait("Amy joined the table"))
+
+    zed.type("/start")
+    check("both nc players see the table and their own cards",
+          zed.wait("Your cards:") and amy.wait("Your cards:"))
+    for pl in (zed, amy):
+        t = pl.text()
+        check("no raw protocol leaks to an nc player",
+              not any(tok in t for tok in ("HOLE ", "ENDTABLE", "SEAT 0", "YOURTURN", "WELCOME")))
+    check("cards are plain ASCII for terminals (e.g. Ah, 10s)",
+          any(__import__("re").search(r"Your cards: \S+[hdcs] \S+[hdcs]$", l) for l in zed.lines))
+    check("both see the same pre-flop table at once",
+          all("Pre-flop | Pot: 15" in pl.text() for pl in (zed, amy)))
+
+    # whoever's turn it is acts; the other sees it
+    actor, other = (zed, amy) if zed.wait(">>> YOUR TURN", 0.3) else (amy, zed)
+    other.type("check"); time.sleep(0.2)
+    check("acting out of turn gives a clear error", other.wait("not your turn"))
+    other.type("hello from nc"); 
+    check("plain text is chat, whole sentence kept",
+          actor.wait("[chat] %s: hello from nc" % ("Amy" if other is amy else "Zed")))
+    actor.type("call")
+    check("an action is announced to both players", other.wait("calls 5") and actor.wait("calls 5"))
+    zed.type("/quit"); time.sleep(0.4)
+    check("quitting is announced", amy.wait("Zed left the table"))
+    check("remaining player wins when the other leaves", amy.wait("wins"))
+    zed.close(); amy.close()
+
+
+def scenario_telnet_bytes():
+    print("\n--- Scenario 6: telnet-style client (binary negotiation bytes, CRLF) ---")
+    sk = socket.create_connection(("127.0.0.1", PORT), timeout=3)
+    sk.sendall(b"\xff\xfb\x1f\xff\xfb\x20\xff\xfd\x01Tina\r\n")
+    time.sleep(0.4)
+    data = sk.recv(4096).decode("latin-1")
+    check("telnet negotiation bytes are ignored and the name is clean",
+          "Tina joined the table" in data and "\xff" not in data)
+    sk.sendall(b"/quit\r\n"); sk.close()
 
 
 if __name__ == "__main__":
@@ -242,6 +324,8 @@ if __name__ == "__main__":
         scenario_timeout()
         scenario_all_in_to_game_over()
         scenario_garbage()
+        scenario_plain_nc()
+        scenario_telnet_bytes()
     finally:
         alive = server.poll() is None
         server.terminate()

@@ -18,12 +18,14 @@
 #include <errno.h>
 #include <time.h>
 #include <unistd.h>
+#include <signal.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <sys/select.h>
 
 #include "poker.h"
 #include "protocol.h"
+#include "render.h"
 
 #define MAX_CLIENTS MAX_PLAYERS
 #define OUT_BUFFER 4096
@@ -34,6 +36,12 @@
 #define DEFAULT_TURN_TIMEOUT 60     // seconds; 0 disables the turn timer
 #define DEFAULT_HAND_DELAY 5        // seconds between hands
 
+// MODE_UNKNOWN: nothing received yet. A client whose first line is "NAME <x>"
+// is one of our programs (MODE_PROTOCOL). Anything else is a person typing in
+// a plain terminal (nc, telnet): MODE_PLAIN, and the server writes readable
+// text for them instead of protocol lines.
+enum { MODE_UNKNOWN, MODE_PROTOCOL, MODE_PLAIN };
+
 typedef struct {
     int socket_fd;
     int player_id;
@@ -42,6 +50,8 @@ typedef struct {
     bool named;         // has sent NAME
     bool seated;        // currently has a seat in the game
     bool eliminated;    // busted out of the current game
+    int mode;           // MODE_* : how this client talks to us
+    Renderer renderer;  // turns protocol into text for MODE_PLAIN clients
 } Client;
 
 typedef enum {
@@ -66,6 +76,8 @@ static void progress(void);
 
 /* ---- Sending ---------------------------------------------------------- */
 
+static void deliver(int fd, const char *message);
+
 static void sendf(int fd, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)));
 static void broadcastf(const char *fmt, ...)
@@ -79,14 +91,57 @@ static void sendf(int fd, const char *fmt, ...) {
     vsnprintf(message, sizeof(message), fmt, args);
     va_end(args);
 
-    send_message(fd, message);
+    deliver(fd, message);
+}
+
+// Send a message to one client. Plain-terminal players get each protocol line
+// turned into readable text (CRLF line ends so telnet shows it properly).
+static void deliver(int fd, const char *message) {
+    int slot = -1;
+
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (clients[i].socket_fd == fd) {
+            slot = i;
+            break;
+        }
+    }
+
+    if (slot < 0 || clients[slot].mode != MODE_PLAIN) {
+        send_message(fd, message);
+        return;
+    }
+
+    char copy[OUT_BUFFER];
+    char text[OUT_BUFFER];
+    char reply[2 * OUT_BUFFER];
+    size_t reply_len = 0;
+
+    snprintf(copy, sizeof(copy), "%s", message);
+    reply[0] = '\0';
+
+    for (char *line = strtok(copy, "\n"); line != NULL;
+         line = strtok(NULL, "\n")) {
+        renderer_feed(&clients[slot].renderer, line, text, sizeof(text));
+
+        for (const char *p = text; *p != '\0' &&
+                                   reply_len + 2 < sizeof(reply); p++) {
+            if (*p == '\n') reply[reply_len++] = '\r';
+            reply[reply_len++] = *p;
+        }
+    }
+
+    reply[reply_len] = '\0';
+
+    if (reply_len > 0) {
+        send_message(fd, reply);
+    }
 }
 
 // Send a message to every connected client
 static void broadcast(const char *message) {
     for (int i = 0; i < MAX_CLIENTS; i++) {
         if (clients[i].socket_fd != -1) {
-            send_message(clients[i].socket_fd, message);
+            deliver(clients[i].socket_fd, message);
         }
     }
 }
@@ -634,6 +689,7 @@ static void remove_client(int index) {
     clients[index].named = false;
     clients[index].seated = false;
     clients[index].eliminated = false;
+    clients[index].mode = MODE_UNKNOWN;
     clients[index].name[0] = '\0';
     linebuf_init(&clients[index].inbuf);
 
@@ -698,7 +754,7 @@ static void handle_name(int slot, const char *name) {
               "MSG A game is in progress; you will be dealt in next hand.\n");
 
         build_table(buffer, sizeof(buffer), true);
-        send_message(c->socket_fd, buffer);
+        deliver(c->socket_fd, buffer);
     }
 }
 
@@ -764,7 +820,7 @@ static void handle_command(int slot, const char *line) {
 
             char buffer[OUT_BUFFER];
             build_table(buffer, sizeof(buffer), true);
-            send_message(c->socket_fd, buffer);
+            deliver(c->socket_fd, buffer);
 
             int seat = seat_of_client(slot);
 
@@ -831,6 +887,133 @@ static void handle_command(int slot, const char *line) {
     }
 }
 
+/* ---- Plain-terminal players (nc / telnet) ------------------------------ */
+
+static void send_plain_help(int slot) {
+    sendf(clients[slot].socket_fd,
+          "MSG Commands: fold | check | call | raise <total> | allin | /table | /quit\n"
+          "MSG The host types /start to begin. Anything else you type is chat.\n");
+}
+
+// Same words the real clients accept, but typed by a person: map them onto
+// protocol commands and reuse handle_command() for everything else.
+static void handle_plain_line(int slot, char *line) {
+    Client *c = &clients[slot];
+    char text[MAX_LINE];
+    char protocol[MAX_LINE + 8];
+
+    snprintf(text, sizeof(text), "%s", skip_spaces(line));
+
+    size_t length = strlen(text);
+    while (length > 0 && (text[length - 1] == ' ' || text[length - 1] == '\t')) {
+        text[--length] = '\0';
+    }
+
+    if (length == 0) {
+        return;
+    }
+
+    if (!c->named) {
+        // Until they have a name, whatever they type is their name.
+        if (strchr(text, ' ') != NULL) {
+            sendf(c->socket_fd, "ERROR Type just your name, with no spaces.\n");
+            return;
+        }
+
+        handle_name(slot, text);
+
+        if (c->named) {
+            send_plain_help(slot);
+        }
+
+        return;
+    }
+
+    bool slash = text[0] == '/';
+
+    // Split into words on a copy: `text` must stay whole for chat.
+    char words[MAX_LINE];
+    char word[32];
+
+    snprintf(words, sizeof(words), "%s", slash ? text + 1 : text);
+
+    char *rest = words;
+    char *first = next_token(&rest);
+
+    if (first == NULL) {
+        return;
+    }
+
+    snprintf(word, sizeof(word), "%s", first);
+    rest = skip_spaces(rest);
+
+    if (str_ieq(word, "help") && slash) {
+        send_plain_help(slot);
+        return;
+    }
+
+    bool plain_verb = str_ieq(word, "fold") || str_ieq(word, "check") ||
+                      str_ieq(word, "call") || str_ieq(word, "allin");
+    bool slash_verb = slash && (str_ieq(word, "start") || str_ieq(word, "table"));
+
+    if (str_ieq(word, "quit") && (slash || *rest == '\0')) {
+        handle_command(slot, "QUIT");
+        return;
+    }
+
+    if ((plain_verb || slash_verb) && *rest == '\0') {
+        snprintf(protocol, sizeof(protocol), "%s", word);
+        handle_command(slot, protocol);
+        return;
+    }
+
+    if (str_ieq(word, "raise") || str_ieq(word, "bet")) {
+        Command cmd;
+
+        snprintf(protocol, sizeof(protocol), "RAISE %s", rest);
+
+        if (parse_command(protocol, &cmd)) {
+            handle_command(slot, protocol);
+        } else {
+            sendf(c->socket_fd,
+                  "ERROR Usage: raise <total amount>   (for example: raise 60)\n");
+        }
+
+        return;
+    }
+
+    if (slash) {
+        sendf(c->socket_fd, "ERROR Unknown command. Type /help for the list.\n");
+        return;
+    }
+
+    snprintf(protocol, sizeof(protocol), "CHAT %s", text);
+    handle_command(slot, protocol);
+}
+
+// First line decides how this connection talks to us.
+static void handle_line(int slot, char *line) {
+    Client *c = &clients[slot];
+
+    if (c->mode == MODE_UNKNOWN) {
+        Command cmd;
+
+        if (parse_command(line, &cmd) && cmd.type == CMD_NAME) {
+            c->mode = MODE_PROTOCOL;
+            sendf(c->socket_fd, "WELCOME %d\n", c->player_id);
+        } else {
+            c->mode = MODE_PLAIN;
+            renderer_init(&c->renderer, false, false);
+        }
+    }
+
+    if (c->mode == MODE_PLAIN) {
+        handle_plain_line(slot, line);
+    } else {
+        handle_command(slot, line);
+    }
+}
+
 /* ---- Startup ---------------------------------------------------------- */
 
 static void seed_random(void) {
@@ -851,6 +1034,8 @@ static void seed_random(void) {
 }
 
 int main(int argc, char *argv[]) {
+
+    signal(SIGPIPE, SIG_IGN);   // a dropped connection must not kill the program
 
     int server_fd;
     int next_player_id = 1;
@@ -879,6 +1064,7 @@ int main(int argc, char *argv[]) {
         clients[i].named = false;
         clients[i].seated = false;
         clients[i].eliminated = false;
+        clients[i].mode = MODE_UNKNOWN;
         clients[i].name[0] = '\0';
         linebuf_init(&clients[i].inbuf);
     }
@@ -919,7 +1105,7 @@ int main(int argc, char *argv[]) {
         exit(EXIT_FAILURE);
     }
 
-    printf("Poker server listening on port %d...\n", port);
+    printf("Poker server listening on port %d... (build %s %s)\n", port, __DATE__, __TIME__);
 
     // STEP 5: Monitor all sockets
     while (1) {
@@ -998,9 +1184,13 @@ int main(int argc, char *argv[]) {
                     clients[slot].name[0] = '\0';
                     linebuf_init(&clients[slot].inbuf);
 
-                    sendf(new_fd, "WELCOME %d\n", clients[slot].player_id);
-                    sendf(new_fd, "MSG Welcome to the poker server! "
-                                  "Join the table with NAME <name>.\n");
+                    clients[slot].mode = MODE_UNKNOWN;
+
+                    // WELCOME is sent once we know this is one of our own
+                    // clients. People using nc/telnet see this banner.
+                    send_message(new_fd,
+                                 "# Welcome to the poker server!\r\n"
+                                 "# Type your name and press Enter to join.\r\n");
 
                     printf("Player %d connected!\n",
                            clients[slot].player_id);
@@ -1028,6 +1218,23 @@ int main(int argc, char *argv[]) {
                 continue;
             }
 
+            // Telnet clients send option negotiation (0xFF + 2 bytes): drop it.
+            int kept = 0;
+
+            for (int b = 0; b < bytes; b++) {
+                unsigned char byte = (unsigned char)incoming[b];
+
+                if (byte == 0xFF) {
+                    b += (b + 1 < bytes && (unsigned char)incoming[b + 1] >= 0xFB)
+                             ? 2 : 1;
+                    continue;
+                }
+
+                incoming[kept++] = (char)byte;
+            }
+
+            bytes = kept;
+
             if (!linebuf_append(&clients[i].inbuf, incoming, bytes)) {
                 // Message too long
                 remove_client(i);
@@ -1048,7 +1255,7 @@ int main(int argc, char *argv[]) {
                     break;
                 }
 
-                handle_command(i, line);
+                handle_line(i, line);
             }
         }
     }
