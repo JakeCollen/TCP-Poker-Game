@@ -1,51 +1,89 @@
 
 // server.c
+//
+// TCP poker server. One process, one table, up to MAX_PLAYERS players.
+// A single select() loop handles new connections, client commands and the
+// turn / between-hands timers, so there is no threading and no locking.
+//
+// Poker rules live in src/game/, the wire format in src/common/protocol.c;
+// this file connects the two.
+
+#define _POSIX_C_SOURCE 200809L
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <time.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <sys/select.h>
 
-#define PORT 8080
-#define MAX_CLIENTS 10
-#define BUFFER_SIZE 1024
+#include "poker.h"
+#include "protocol.h"
+
+#define MAX_CLIENTS MAX_PLAYERS
+#define OUT_BUFFER 4096
+
+#define STARTING_CHIPS 1000
+#define SMALL_BLIND 5
+#define BIG_BLIND 10
+#define DEFAULT_TURN_TIMEOUT 60     // seconds; 0 disables the turn timer
+#define DEFAULT_HAND_DELAY 5        // seconds between hands
 
 typedef struct {
     int socket_fd;
     int player_id;
-    char buffer[BUFFER_SIZE];
-    int buffer_len;
+    LineBuffer inbuf;
+    char name[MAX_NAME_LEN + 1];
+    bool named;         // has sent NAME
+    bool seated;        // currently has a seat in the game
+    bool eliminated;    // busted out of the current game
 } Client;
 
-Client clients[MAX_CLIENTS];
+typedef enum {
+    PHASE_LOBBY,            // waiting for the host to START
+    PHASE_IN_HAND,          // a hand is being played
+    PHASE_BETWEEN_HANDS     // short pause after a hand
+} Phase;
 
-// Send all bytes, including when send() sends only part
-int send_all(int fd, const char *data, int length) {
-    int total = 0;
+static Client clients[MAX_CLIENTS];
 
-    while (total < length) {
-        int n = send(fd, data + total,
-                     length - total, MSG_NOSIGNAL);
+static Game game;
+static int owner[MAX_PLAYERS];          // game seat -> client slot (-1: none)
+static int chips_before[MAX_PLAYERS];   // for reporting winnings
+static Phase phase = PHASE_LOBBY;
+static int hand_number = 0;
 
-        if (n <= 0)
-            return -1;
+static time_t deadline = 0;             // 0 = no timer running
+static int turn_timeout = DEFAULT_TURN_TIMEOUT;
+static int hand_delay = DEFAULT_HAND_DELAY;
 
-        total += n;
-    }
+static void progress(void);
 
-    return 0;
-}
+/* ---- Sending ---------------------------------------------------------- */
 
-// Send a message to one client
-void send_message(int fd, const char *message) {
-    send_all(fd, message, strlen(message));
+static void sendf(int fd, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+static void broadcastf(const char *fmt, ...)
+    __attribute__((format(printf, 1, 2)));
+
+static void sendf(int fd, const char *fmt, ...) {
+    char message[OUT_BUFFER];
+    va_list args;
+
+    va_start(args, fmt);
+    vsnprintf(message, sizeof(message), fmt, args);
+    va_end(args);
+
+    send_message(fd, message);
 }
 
 // Send a message to every connected client
-void broadcast(const char *message) {
+static void broadcast(const char *message) {
     for (int i = 0; i < MAX_CLIENTS; i++) {
         if (clients[i].socket_fd != -1) {
             send_message(clients[i].socket_fd, message);
@@ -53,31 +91,799 @@ void broadcast(const char *message) {
     }
 }
 
+static void broadcastf(const char *fmt, ...) {
+    char message[OUT_BUFFER];
+    va_list args;
+
+    va_start(args, fmt);
+    vsnprintf(message, sizeof(message), fmt, args);
+    va_end(args);
+
+    broadcast(message);
+}
+
+/* ---- Small helpers ---------------------------------------------------- */
+
+static void client_label(int slot, char *out, size_t size) {
+    if (clients[slot].named) {
+        snprintf(out, size, "%s", clients[slot].name);
+    } else {
+        snprintf(out, size, "Guest%d", clients[slot].player_id);
+    }
+}
+
+static int seat_of_client(int slot) {
+    for (int i = 0; i < game.player_count; i++) {
+        if (owner[i] == slot) {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+// The host is the earliest-connected player who has joined the table.
+static int host_slot(void) {
+    int best = -1;
+
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (clients[i].socket_fd != -1 && clients[i].named &&
+            (best == -1 || clients[i].player_id < clients[best].player_id)) {
+            best = i;
+        }
+    }
+
+    return best;
+}
+
+static int count_named(void) {
+    int count = 0;
+
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (clients[i].socket_fd != -1 && clients[i].named) {
+            count++;
+        }
+    }
+
+    return count;
+}
+
+static void snapshot_chips(void) {
+    for (int i = 0; i < game.player_count; i++) {
+        chips_before[i] = game.players[i].chips;
+    }
+}
+
+static void set_timer(int seconds) {
+    deadline = seconds > 0 ? time(NULL) + seconds : 0;
+}
+
+// Strip control characters so one player cannot mess with another's terminal.
+static void sanitize_text(char *text) {
+    for (char *p = text; *p != '\0'; p++) {
+        unsigned char c = (unsigned char)*p;
+
+        if (c < 32 || c == 127) {
+            *p = (c == '\t') ? ' ' : '?';
+        }
+    }
+}
+
+/* ---- Table snapshots -------------------------------------------------- */
+
+static void build_table(char *buffer, size_t size, bool show_turn) {
+    size_t len = 0;
+    int small_blind = -1;
+    int big_blind = -1;
+
+    if (game.player_count >= 2) {
+        get_blind_positions(&game, &small_blind, &big_blind);
+    }
+
+    int turn = (show_turn && phase == PHASE_IN_HAND && !game.hand_complete)
+                   ? game.current_player : -1;
+
+    len += (size_t)snprintf(buffer + len, size - len,
+                            "TABLE %s %d %d %d %d %d %d %d\n",
+                            stage_name(game.stage), game.pot,
+                            game.current_bet, game.dealer_position,
+                            small_blind, big_blind, turn,
+                            game.player_count);
+
+    for (int i = 0; i < game.player_count && len < size; i++) {
+        const Player *p = &game.players[i];
+        const char *status = "ACTIVE";
+
+        if (p->folded) {
+            status = "FOLDED";
+        } else if (p->chips == 0) {
+            status = "ALLIN";
+        }
+
+        len += (size_t)snprintf(buffer + len, size - len,
+                                "SEAT %d %s %d %d %s\n",
+                                i, p->name, p->chips, p->current_bet, status);
+    }
+
+    if (len < size) {
+        len += (size_t)snprintf(buffer + len, size - len, "BOARD");
+
+        if (game.community_card_count == 0) {
+            len += (size_t)snprintf(buffer + len, size - len, " -");
+        }
+
+        for (int i = 0; i < game.community_card_count && len < size; i++) {
+            char card[3];
+            card_to_string(game.community_cards[i], card);
+            len += (size_t)snprintf(buffer + len, size - len, " %s", card);
+        }
+
+        len += (size_t)snprintf(buffer + len, size - len, "\nENDTABLE\n");
+    }
+}
+
+static void broadcast_table(bool show_turn) {
+    char buffer[OUT_BUFFER];
+
+    build_table(buffer, sizeof(buffer), show_turn);
+    broadcast(buffer);
+}
+
+static void send_hole_cards(int seat) {
+    int slot = owner[seat];
+
+    if (slot < 0) {
+        return;
+    }
+
+    char first[3];
+    char second[3];
+
+    card_to_string(game.players[seat].hole_cards[0], first);
+    card_to_string(game.players[seat].hole_cards[1], second);
+
+    sendf(clients[slot].socket_fd, "HOLE %s %s\n", first, second);
+}
+
+/* ---- Game session ----------------------------------------------------- */
+
+static void lobby_reset(void) {
+    initialize_game(&game, STARTING_CHIPS, SMALL_BLIND, BIG_BLIND);
+
+    for (int i = 0; i < MAX_PLAYERS; i++) {
+        owner[i] = -1;
+    }
+
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        clients[i].seated = false;
+        clients[i].eliminated = false;
+    }
+
+    phase = PHASE_LOBBY;
+    hand_number = 0;
+    deadline = 0;
+}
+
+// Give a seat to every joined player who does not have one yet.
+// Only called between hands, so the seat array is never changed mid-hand.
+static void seat_waiting_players(void) {
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        Client *c = &clients[i];
+
+        if (c->socket_fd == -1 || !c->named || c->seated || c->eliminated) {
+            continue;
+        }
+
+        if (game.player_count >= MAX_PLAYERS) {
+            break;
+        }
+
+        if (add_player(&game, c->name)) {
+            owner[game.player_count - 1] = i;
+            c->seated = true;
+        }
+    }
+}
+
+static void end_game(void) {
+    if (game.player_count == 1) {
+        broadcastf("GAMEOVER %s\n", game.players[0].name);
+        printf("Game over. Winner: %s\n", game.players[0].name);
+    } else {
+        broadcast("MSG Not enough players to continue; the game has ended.\n");
+        printf("Game ended: not enough players.\n");
+    }
+
+    lobby_reset();
+    broadcast("MSG Back in the lobby. The host can type /start to play again.\n");
+}
+
+static void start_hand_now(void) {
+    hand_number++;
+
+    if (!start_hand(&game)) {
+        broadcast("ERROR Could not start the hand.\n");
+        end_game();
+        return;
+    }
+
+    phase = PHASE_IN_HAND;
+    deadline = 0;
+
+    printf("Hand %d: %d players, dealer %s.\n", hand_number,
+           game.player_count, game.players[game.dealer_position].name);
+
+    broadcastf("HAND %d %s\n", hand_number,
+               game.players[game.dealer_position].name);
+
+    for (int seat = 0; seat < game.player_count; seat++) {
+        send_hole_cards(seat);
+    }
+
+    progress();
+}
+
+static void begin_game(void) {
+    lobby_reset();
+    seat_waiting_players();
+
+    broadcastf("MSG The game begins: %d players, %d chips each, blinds %d/%d.\n",
+               game.player_count, STARTING_CHIPS, SMALL_BLIND, BIG_BLIND);
+    printf("Game started with %d players.\n", game.player_count);
+
+    start_hand_now();
+}
+
+static void begin_next_hand(void) {
+    prepare_next_hand(&game, owner);
+    seat_waiting_players();
+
+    if (game.player_count < 2) {
+        end_game();
+        return;
+    }
+
+    start_hand_now();
+}
+
+// Announce the result of a hand and start the pause before the next one.
+static void finish_hand(bool showdown) {
+    char description[MAX_PLAYERS][64];
+
+    for (int i = 0; i < MAX_PLAYERS; i++) {
+        description[i][0] = '\0';
+    }
+
+    if (showdown) {
+        int bets_before[MAX_PLAYERS];
+
+        for (int i = 0; i < game.player_count; i++) {
+            bets_before[i] = game.players[i].total_bet;
+        }
+
+        // resolve_showdown repeats this, harmlessly; doing it here lets us
+        // announce the refund and keep it out of the "winnings".
+        return_uncalled_bets(&game);
+
+        for (int i = 0; i < game.player_count; i++) {
+            int refund = bets_before[i] - game.players[i].total_bet;
+
+            if (refund > 0) {
+                broadcastf("MSG Uncalled bet of %d returned to %s.\n",
+                           refund, game.players[i].name);
+            }
+        }
+
+        for (int i = 0; i < game.player_count; i++) {
+            Player *p = &game.players[i];
+
+            if (!p->active || p->folded) {
+                continue;
+            }
+
+            HandResult hand = evaluate_hand(p, game.community_cards);
+            char first[3];
+            char second[3];
+
+            describe_hand(hand, description[i], sizeof(description[i]));
+            card_to_string(p->hole_cards[0], first);
+            card_to_string(p->hole_cards[1], second);
+
+            broadcastf("REVEAL %s %s %s %s\n",
+                       p->name, first, second, description[i]);
+        }
+
+        snapshot_chips();
+
+        if (!resolve_showdown(&game)) {
+            broadcast("ERROR Internal error while resolving the showdown.\n");
+        }
+    }
+
+    for (int i = 0; i < game.player_count; i++) {
+        int won = game.players[i].chips - chips_before[i];
+
+        if (won > 0) {
+            if (description[i][0] != '\0') {
+                broadcastf("WIN %s %d %s\n",
+                           game.players[i].name, won, description[i]);
+            } else {
+                broadcastf("WIN %s %d\n", game.players[i].name, won);
+            }
+
+            printf("Hand %d: %s wins %d.\n",
+                   hand_number, game.players[i].name, won);
+        }
+    }
+
+    // Anyone out of chips is eliminated for the rest of this game.
+    for (int i = 0; i < game.player_count; i++) {
+        if (owner[i] >= 0 && game.players[i].chips <= 0) {
+            broadcastf("OUT %s\n", game.players[i].name);
+
+            clients[owner[i]].seated = false;
+            clients[owner[i]].eliminated = true;
+            owner[i] = -1;
+        }
+    }
+
+    // No table is printed here: the result lines above are the end of the hand,
+    // and the next hand's first table shows the new stacks.
+    phase = PHASE_BETWEEN_HANDS;
+    set_timer(hand_delay);
+}
+
+// Tell the player whose turn it is what they may do, and start their timer.
+static void prompt_current(void) {
+    int seat = game.current_player;
+    int slot = owner[seat];
+    Player *p = &game.players[seat];
+
+    if (slot < 0) {
+        // Should not happen (disconnects fold immediately); stay safe.
+        snapshot_chips();
+        force_fold(&game, seat);
+        progress();
+        return;
+    }
+
+    broadcast_table(true);
+
+    int to_call = game.current_bet - p->current_bet;
+    int max_to = p->current_bet + p->chips;
+    int min_to = 0;
+
+    if (to_call > p->chips) {
+        to_call = p->chips;
+    }
+
+    // Raising is allowed unless betting was not reopened to this player.
+    if (!p->acted_this_round && max_to > game.current_bet) {
+        min_to = game.current_bet + game.min_raise;
+
+        if (min_to > max_to) {
+            min_to = max_to;    // short all-in
+        }
+    }
+
+    sendf(clients[slot].socket_fd, "YOURTURN %d %d %d %d\n",
+          to_call, min_to, max_to, turn_timeout);
+
+    set_timer(turn_timeout);
+}
+
+// Run the hand forward until somebody must act or the hand is over.
+static void progress(void) {
+    for (;;) {
+        switch (step_hand(&game)) {
+            case STEP_NEW_STREET:
+                // If somebody is about to be prompted, that prompt carries the
+                // table. Otherwise (everyone all-in) show the new street here.
+                if (betting_over(&game)) {
+                    broadcast_table(false);
+                }
+                break;
+
+            case STEP_ACTION_NEEDED:
+                prompt_current();
+                return;
+
+            case STEP_SHOWDOWN:
+                finish_hand(true);
+                return;
+
+            case STEP_HAND_COMPLETE:
+                finish_hand(false);
+                return;
+
+            default:
+                broadcast("ERROR Internal error; ending the game.\n");
+                end_game();
+                return;
+        }
+    }
+}
+
+/* ---- Player actions --------------------------------------------------- */
+
+// Why player_action() refused something (mirrors its checks, in order).
+static void explain_refusal(int seat, ActionType type, int amount,
+                            char *out, size_t size) {
+    const Player *p = &game.players[seat];
+    int to_call = game.current_bet - p->current_bet;
+
+    switch (type) {
+        case ACTION_CHECK:
+            snprintf(out, size, "You cannot check; call %d, raise or fold.",
+                     to_call);
+            break;
+
+        case ACTION_CALL:
+            snprintf(out, size, "There is nothing to call; check or bet.");
+            break;
+
+        case ACTION_RAISE:
+            if (amount <= game.current_bet) {
+                snprintf(out, size,
+                         "Your raise must be more than the current bet (%d).",
+                         game.current_bet);
+            } else if (p->acted_this_round) {
+                snprintf(out, size,
+                         "Betting has not been reopened to you; call or fold.");
+            } else if (amount - p->current_bet > p->chips) {
+                snprintf(out, size,
+                         "You only have %d chips (the most you can bet is %d).",
+                         p->chips, p->current_bet + p->chips);
+            } else {
+                snprintf(out, size, "The minimum raise is to %d.",
+                         game.current_bet + game.min_raise);
+            }
+            break;
+
+        default:
+            snprintf(out, size, "That action is not allowed right now.");
+            break;
+    }
+}
+
+static void do_action(int seat, ActionType type, int amount) {
+    Player *p = &game.players[seat];
+    int slot = owner[seat];
+    int previous_bet = game.current_bet;
+    int chips_start = p->chips;
+
+    snapshot_chips();
+
+    if (!player_action(&game, seat, type, amount)) {
+        char reason[160];
+
+        explain_refusal(seat, type, amount, reason, sizeof(reason));
+
+        if (slot >= 0) {
+            sendf(clients[slot].socket_fd, "ERROR %s\n", reason);
+        }
+
+        return;
+    }
+
+    deadline = 0;
+
+    const char *all_in = (p->chips == 0 && type != ACTION_FOLD &&
+                          type != ACTION_CHECK) ? " ALLIN" : "";
+
+    switch (type) {
+        case ACTION_FOLD:
+            broadcastf("ACTION %s FOLD\n", p->name);
+            break;
+        case ACTION_CHECK:
+            broadcastf("ACTION %s CHECK\n", p->name);
+            break;
+        case ACTION_CALL:
+            broadcastf("ACTION %s CALL %d%s\n",
+                       p->name, chips_start - p->chips, all_in);
+            break;
+        case ACTION_RAISE:
+            broadcastf("ACTION %s %s %d%s\n", p->name,
+                       previous_bet == 0 ? "BET" : "RAISE", amount, all_in);
+            break;
+    }
+
+    progress();
+}
+
+// The turn timer expired: check if free, otherwise fold.
+static void auto_act(void) {
+    int seat = game.current_player;
+    Player *p = &game.players[seat];
+
+    broadcastf("MSG %s ran out of time.\n", p->name);
+
+    if (game.current_bet - p->current_bet == 0) {
+        do_action(seat, ACTION_CHECK, 0);
+    } else {
+        do_action(seat, ACTION_FOLD, 0);
+    }
+}
+
+static void on_timer(void) {
+    deadline = 0;
+
+    if (phase == PHASE_IN_HAND && !game.hand_complete &&
+        game.current_player >= 0) {
+        auto_act();
+    } else if (phase == PHASE_BETWEEN_HANDS) {
+        begin_next_hand();
+    }
+}
+
+/* ---- Clients ---------------------------------------------------------- */
+
 // Remove a disconnected client
-void remove_client(int index) {
-    printf("Player %d disconnected.\n",
-           clients[index].player_id);
+static void remove_client(int index) {
+    char label[32];
+    client_label(index, label, sizeof(label));
+
+    printf("%s (player %d) disconnected.\n", label, clients[index].player_id);
+
+    int seat = seat_of_client(index);
 
     close(clients[index].socket_fd);
 
     clients[index].socket_fd = -1;
     clients[index].player_id = -1;
-    clients[index].buffer_len = 0;
+    clients[index].named = false;
+    clients[index].seated = false;
+    clients[index].eliminated = false;
+    clients[index].name[0] = '\0';
+    linebuf_init(&clients[index].inbuf);
+
+    broadcastf("MSG %s left the table.\n", label);
+
+    if (seat >= 0) {
+        owner[seat] = -1;
+
+        if (phase == PHASE_IN_HAND) {
+            snapshot_chips();
+
+            if (force_fold(&game, seat)) {
+                progress();
+            }
+        }
+    }
 }
 
-int main(void) {
+static void handle_name(int slot, const char *name) {
+    Client *c = &clients[slot];
+
+    if (c->named) {
+        sendf(c->socket_fd, "ERROR You have already joined as %s.\n", c->name);
+        return;
+    }
+
+    if (!valid_player_name(name)) {
+        sendf(c->socket_fd,
+              "ERROR Names are 1-%d characters: letters, digits, _ or -.\n",
+              MAX_NAME_LEN);
+        return;
+    }
+
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (clients[i].socket_fd != -1 && clients[i].named &&
+            str_ieq(clients[i].name, name)) {
+            sendf(c->socket_fd, "ERROR The name %s is already taken.\n", name);
+            return;
+        }
+    }
+
+    snprintf(c->name, sizeof(c->name), "%s", name);
+    c->named = true;
+
+    sendf(c->socket_fd, "NAMEOK %s\n", c->name);
+    broadcastf("MSG %s joined the table.\n", c->name);
+    printf("Player %d is now known as %s.\n", c->player_id, c->name);
+
+    if (phase == PHASE_LOBBY) {
+        if (host_slot() == slot) {
+            sendf(c->socket_fd,
+                  "MSG You are the host. Type /start when everyone has joined.\n");
+        } else {
+            sendf(c->socket_fd,
+                  "MSG Waiting for the host (%s) to start the game.\n",
+                  clients[host_slot()].name);
+        }
+    } else {
+        char buffer[OUT_BUFFER];
+
+        sendf(c->socket_fd,
+              "MSG A game is in progress; you will be dealt in next hand.\n");
+
+        build_table(buffer, sizeof(buffer), true);
+        send_message(c->socket_fd, buffer);
+    }
+}
+
+static void handle_command(int slot, const char *line) {
+    Client *c = &clients[slot];
+    Command cmd;
+
+    if (!parse_command(line, &cmd)) {
+        sendf(c->socket_fd, "ERROR Unrecognized command.\n");
+        return;
+    }
+
+    if (cmd.type == CMD_QUIT) {
+        remove_client(slot);
+        return;
+    }
+
+    if (cmd.type == CMD_NAME) {
+        handle_name(slot, cmd.text);
+        return;
+    }
+
+    if (cmd.type == CMD_CHAT) {
+        char label[32];
+        char text[MAX_CHAT_LEN + 1];
+
+        client_label(slot, label, sizeof(label));
+        strncpy(text, cmd.text, sizeof(text) - 1);   // long chat is cut off
+        text[sizeof(text) - 1] = '\0';
+        sanitize_text(text);
+
+        printf("%s: %s\n", label, text);
+        broadcastf("CHAT %s %s\n", label, text);
+        return;
+    }
+
+    if (!c->named) {
+        sendf(c->socket_fd, "ERROR Join the table first with NAME <name>.\n");
+        return;
+    }
+
+    switch (cmd.type) {
+        case CMD_START:
+            if (phase != PHASE_LOBBY) {
+                sendf(c->socket_fd, "ERROR A game is already in progress.\n");
+            } else if (host_slot() != slot) {
+                sendf(c->socket_fd,
+                      "ERROR Only the host (%s) can start the game.\n",
+                      clients[host_slot()].name);
+            } else if (count_named() < 2) {
+                sendf(c->socket_fd,
+                      "ERROR At least 2 players are needed to start.\n");
+            } else {
+                begin_game();
+            }
+            return;
+
+        case CMD_TABLE: {
+            if (phase == PHASE_LOBBY) {
+                sendf(c->socket_fd, "MSG No game is in progress yet.\n");
+                return;
+            }
+
+            char buffer[OUT_BUFFER];
+            build_table(buffer, sizeof(buffer), true);
+            send_message(c->socket_fd, buffer);
+
+            int seat = seat_of_client(slot);
+
+            if (seat >= 0 && phase == PHASE_IN_HAND) {
+                send_hole_cards(seat);
+            }
+            return;
+        }
+
+        default:
+            break;
+    }
+
+    // Everything left is a betting action.
+    if (phase != PHASE_IN_HAND) {
+        sendf(c->socket_fd, "ERROR There is no hand in progress.\n");
+        return;
+    }
+
+    int seat = seat_of_client(slot);
+
+    if (seat < 0) {
+        sendf(c->socket_fd, "ERROR You are not in this hand.\n");
+        return;
+    }
+
+    if (seat != game.current_player) {
+        sendf(c->socket_fd, "ERROR It is not your turn.\n");
+        return;
+    }
+
+    Player *p = &game.players[seat];
+
+    switch (cmd.type) {
+        case CMD_FOLD:
+            do_action(seat, ACTION_FOLD, 0);
+            break;
+
+        case CMD_CHECK:
+            do_action(seat, ACTION_CHECK, 0);
+            break;
+
+        case CMD_CALL:
+            do_action(seat, ACTION_CALL, 0);
+            break;
+
+        case CMD_RAISE:
+            do_action(seat, ACTION_RAISE, cmd.amount);
+            break;
+
+        case CMD_ALLIN: {
+            int total = p->current_bet + p->chips;
+
+            if (total > game.current_bet) {
+                do_action(seat, ACTION_RAISE, total);
+            } else {
+                do_action(seat, ACTION_CALL, 0);
+            }
+            break;
+        }
+
+        default:
+            break;
+    }
+}
+
+/* ---- Startup ---------------------------------------------------------- */
+
+static void seed_random(void) {
+    unsigned seed = (unsigned)time(NULL) ^ ((unsigned)getpid() << 16);
+    FILE *f = fopen("/dev/urandom", "rb");
+
+    if (f != NULL) {
+        unsigned extra;
+
+        if (fread(&extra, sizeof(extra), 1, f) == 1) {
+            seed ^= extra;
+        }
+
+        fclose(f);
+    }
+
+    srand(seed);
+}
+
+int main(int argc, char *argv[]) {
 
     int server_fd;
     int next_player_id = 1;
+    int port = DEFAULT_PORT;
 
     struct sockaddr_in server_addr;
+
+    // Optional: poker_server [port] [turn_timeout_seconds] [hand_delay_seconds]
+    if (argc >= 2) port = atoi(argv[1]);
+    if (argc >= 3) turn_timeout = atoi(argv[2]);
+    if (argc >= 4) hand_delay = atoi(argv[3]);
+
+    if (port <= 0 || port > 65535 || turn_timeout < 0 || hand_delay < 0) {
+        fprintf(stderr,
+                "Usage: %s [port] [turn_timeout_seconds] [hand_delay_seconds]\n",
+                argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    seed_random();
 
     // Initialize client list
     for (int i = 0; i < MAX_CLIENTS; i++) {
         clients[i].socket_fd = -1;
         clients[i].player_id = -1;
-        clients[i].buffer_len = 0;
+        clients[i].named = false;
+        clients[i].seated = false;
+        clients[i].eliminated = false;
+        clients[i].name[0] = '\0';
+        linebuf_init(&clients[i].inbuf);
     }
+
+    lobby_reset();
 
     // STEP 1: Create TCP socket
     server_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -96,7 +902,7 @@ int main(void) {
 
     server_addr.sin_family = AF_INET;
     server_addr.sin_addr.s_addr = INADDR_ANY;
-    server_addr.sin_port = htons(PORT);
+    server_addr.sin_port = htons((unsigned short)port);
 
     // STEP 3: Bind socket
     if (bind(server_fd, (struct sockaddr *)&server_addr,
@@ -113,7 +919,7 @@ int main(void) {
         exit(EXIT_FAILURE);
     }
 
-    printf("Poker server listening on port %d...\n", PORT);
+    printf("Poker server listening on port %d...\n", port);
 
     // STEP 5: Monitor all sockets
     while (1) {
@@ -137,17 +943,33 @@ int main(void) {
             }
         }
 
-        // Wait for activity
+        // Wait for activity, but wake up for the turn / next-hand timer
+        struct timeval timeout;
+        struct timeval *timeout_ptr = NULL;
+
+        if (deadline != 0) {
+            time_t remaining = deadline - time(NULL);
+
+            timeout.tv_sec = remaining > 0 ? remaining : 0;
+            timeout.tv_usec = 0;
+            timeout_ptr = &timeout;
+        }
+
         int activity = select(max_fd + 1, &read_fds,
-                              NULL, NULL, NULL);
+                              NULL, NULL, timeout_ptr);
 
         if (activity < 0) {
-            perror("select");
+            if (errno != EINTR)
+                perror("select");
             continue;
         }
 
+        if (deadline != 0 && time(NULL) >= deadline) {
+            on_timer();
+        }
+
         // STEP 6: Check for new connections
-        if (FD_ISSET(server_fd, &read_fds)) {
+        if (activity > 0 && FD_ISSET(server_fd, &read_fds)) {
 
             int new_fd = accept(server_fd, NULL, NULL);
 
@@ -164,30 +986,24 @@ int main(void) {
 
                 if (slot == -1 || new_fd >= FD_SETSIZE) {
                     send_message(new_fd,
-                                 "Server is full.\n");
+                                 "ERROR Server is full.\n");
                     close(new_fd);
                 }
                 else {
                     clients[slot].socket_fd = new_fd;
                     clients[slot].player_id = next_player_id++;
-                    clients[slot].buffer_len = 0;
+                    clients[slot].named = false;
+                    clients[slot].seated = false;
+                    clients[slot].eliminated = false;
+                    clients[slot].name[0] = '\0';
+                    linebuf_init(&clients[slot].inbuf);
 
-                    char message[128];
-
-                    snprintf(message, sizeof(message),
-                             "WELCOME %d\n",
-                             clients[slot].player_id);
-
-                    send_message(new_fd, message);
+                    sendf(new_fd, "WELCOME %d\n", clients[slot].player_id);
+                    sendf(new_fd, "MSG Welcome to the poker server! "
+                                  "Join the table with NAME <name>.\n");
 
                     printf("Player %d connected!\n",
                            clients[slot].player_id);
-
-                    snprintf(message, sizeof(message),
-                             "Player %d joined the server.\n",
-                             clients[slot].player_id);
-
-                    broadcast(message);
                 }
             }
         }
@@ -197,7 +1013,8 @@ int main(void) {
 
             int fd = clients[i].socket_fd;
 
-            if (fd == -1 || !FD_ISSET(fd, &read_fds))
+            // (fd may be -1 if a command in this pass removed the client)
+            if (fd == -1 || activity <= 0 || !FD_ISSET(fd, &read_fds))
                 continue;
 
             char incoming[512];
@@ -207,55 +1024,31 @@ int main(void) {
 
             // Client disconnected or error
             if (bytes <= 0) {
-                int player_id = clients[i].player_id;
                 remove_client(i);
-
-                char message[128];
-
-                snprintf(message, sizeof(message),
-                         "Player %d left the server.\n",
-                         player_id);
-
-                broadcast(message);
                 continue;
             }
 
-            // Process received bytes
-            for (int j = 0; j < bytes; j++) {
+            if (!linebuf_append(&clients[i].inbuf, incoming, bytes)) {
+                // Message too long
+                remove_client(i);
+                continue;
+            }
 
-                char c = incoming[j];
+            // Process every complete line we now have
+            char line[MAX_LINE];
+            int result;
 
-                if (c == '\n') {
+            while (clients[i].socket_fd != -1 &&
+                   (result = linebuf_pop(&clients[i].inbuf,
+                                         line, sizeof(line))) != 0) {
 
-                    clients[i].buffer[
-                        clients[i].buffer_len] = '\0';
-
-                    char message[BUFFER_SIZE + 128];
-
-                    snprintf(message, sizeof(message),
-                             "Player %d: %s\n",
-                             clients[i].player_id,
-                             clients[i].buffer);
-
-                    printf("%s", message);
-                    broadcast(message);
-
-                    clients[i].buffer_len = 0;
+                if (result < 0) {
+                    // Message too long
+                    remove_client(i);
+                    break;
                 }
-                else if (c != '\r') {
 
-                    if (clients[i].buffer_len <
-                        BUFFER_SIZE - 1) {
-
-                        clients[i].buffer[
-                            clients[i].buffer_len++] = c;
-                    }
-                    else {
-                        // Message too long
-                        remove_client(i);
-                        break;
-                    }
-                }
+                handle_command(i, line);
             }
         }
     }

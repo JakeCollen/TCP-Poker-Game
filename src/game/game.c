@@ -238,16 +238,8 @@ bool post_blinds(Game *game) {
 
     int small_blind_player;
     int big_blind_player;
-    
-    if (game->player_count == 2) {
-        small_blind_player = game->dealer_position;
-        big_blind_player = (game->dealer_position + 1) % game->player_count;
-    } else {
-        small_blind_player = (game->dealer_position + 1) % game->player_count;
-        big_blind_player = (game->dealer_position + 2) % game->player_count;
-    }
 
-    
+    get_blind_positions(game, &small_blind_player, &big_blind_player);
 
     Player *small = &game->players[small_blind_player];
     Player *big = &game->players[big_blind_player];
@@ -277,7 +269,8 @@ bool post_blinds(Game *game) {
     big->total_bet += big_amount;
     game->pot += big_amount;
 
-    game->current_bet = big_amount;
+    /* A short-stacked big blind must not leave the bet to match below the small blind. */
+    game->current_bet = big_amount > small_amount ? big_amount : small_amount;
     game->min_raise = game->big_blind;
 
     return true;

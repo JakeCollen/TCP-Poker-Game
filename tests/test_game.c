@@ -167,7 +167,7 @@ int test_multiple_folds(void) {
     game.pot = 0;
 
     int passed =
-        game.players[0].chips == 1000 &&
+        game.players[0].chips == 1100 &&
         game.players[1].chips == 950 &&
         game.players[2].chips == 950 &&
         game.pot == 0;
@@ -315,7 +315,7 @@ int main(void) {
     printf("\n========== FULL GAME TESTS ==========\n\n");
 
     int passed = 0;
-    int total = 5;
+    int total = 6;
 
     passed += test_normal_hand();
     passed += test_multiple_folds();
